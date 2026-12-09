@@ -218,6 +218,10 @@ direct = {}
 Configures TLS certificates and hostnames. Example:
 
 ```toml
+# Host whose certificate and reverse proxy answer unknown SNIs.
+# Top-level key: must be placed before any [[host]] table.
+# catch_all_sni = "api.example.com"
+
 # Main TLS hosts for traffic tunneling
 [[main_hosts]]
 hostname = "vpn.example.com"
@@ -241,10 +245,6 @@ private_key_path = "certs/key.pem"
 # hostname = "api.example.com"
 # cert_chain_path = "certs/cert.pem"
 # private_key_path = "certs/key.pem"
-
-# Host whose certificate and reverse proxy answer client hellos with an
-# unknown SNI (optional, requires reverse_proxy and the host above)
-# catch_all_sni = "api.example.com"
 
 # Subscription hosts (optional, requires [subscription] in main settings)
 # [[subscription_hosts]]

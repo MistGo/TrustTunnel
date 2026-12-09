@@ -9,7 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 
 - Reverse proxy: `[reverse_proxy] forward_unauthenticated = true` forwards requests that fail authentication to the origin server instead of answering with a bare `407`/`404`. The origin's response (for nginx, `400 Bad Request` for `CONNECT`) makes the endpoint indistinguishable from the site it fronts. See [#174](https://github.com/TrustTunnel/TrustTunnel/issues/174).
-- TLS hosts: `catch_all_sni = "<hostname>"` presents that host's certificate and reverse proxy for client hellos whose SNI matches no configured host, instead of dropping the connection. See [#100](https://github.com/TrustTunnel/TrustTunnel/issues/100).
+- TLS hosts: `catch_all_sni = "<hostname>"` presents that host's certificate and reverse proxy for client hellos whose SNI matches no configured host, instead of dropping the connection. It is a top-level `hosts.toml` key and must precede any `[[host]]` table. See [#100](https://github.com/TrustTunnel/TrustTunnel/issues/100).
 - QUIC listener: new `[listen_protocols.quic]` settings `cc_algorithm` (`reno`, `cubic`, `bbr`, `bbr2`; default `cubic`) and `discover_pmtu` (default `false`). They expose quiche knobs that were previously unreachable. On a ~70 ms path CUBIC kept download at 15–90 Mbit/s while upload reached 300; switching to `bbr` restored download to 250–300 Mbit/s with no other changes. See [#149](https://github.com/TrustTunnel/TrustTunnel/issues/149), based on [#152](https://github.com/TrustTunnel/TrustTunnel/pull/152).
 
 ### Changed
