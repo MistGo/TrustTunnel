@@ -173,6 +173,11 @@ impl Http3Codec {
             }
             QuicSocketEvent::Close(stream_id) => {
                 // Client finished sending request body; keep write side open for response.
+                // A bare FIN yields h3 `Finished` without a `Data` event, so wake a parked
+                // reader first: `StreamSource::read()` re-checks `stream_finished()` and
+                // returns `Eof` instead of waiting for a readability that never comes.
+                // The wake must happen before the shutdown, which may remove the stream.
+                let _ = self.on_stream_readable(stream_id);
                 let _ = self.on_stream_shutdown(stream_id, Some(quiche::Shutdown::Read));
                 Ok(None)
             }
