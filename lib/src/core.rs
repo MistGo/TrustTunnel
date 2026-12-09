@@ -833,7 +833,12 @@ impl Core {
                             (tunnel::AuthenticationPolicy::Authenticated(auth), guard)
                         }
                         authentication::Status::Reject => {
-                            log_id!(debug, tunnel_id, "SNI authentication failed");
+                            log_id!(
+                                warn,
+                                tunnel_id,
+                                "SNI authentication failed for host {:?}",
+                                server_name
+                            );
                             return;
                         }
                     }

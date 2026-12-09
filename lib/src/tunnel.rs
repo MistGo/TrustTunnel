@@ -253,7 +253,7 @@ impl Tunnel {
                                 let err = ConnectionError::Authentication(
                                     "Authentication failed".to_string(),
                                 );
-                                log_id!(debug, request_id, "{}", err);
+                                log_id!(warn, request_id, "{}", err);
                                 request.fail_request(err);
                                 return;
                             }
@@ -268,7 +268,7 @@ impl Tunnel {
                         let err = ConnectionError::Authentication(
                             "Got request without authentication info on non-authenticated connection".to_string()
                         );
-                        log_id!(debug, request_id, "{}", err);
+                        log_id!(warn, request_id, "{}", err);
                         request.fail_request(err);
                         return;
                     }
