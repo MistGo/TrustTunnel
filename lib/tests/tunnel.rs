@@ -334,6 +334,61 @@ async fn h3_tcp_upload() {
 }
 
 #[tokio::test]
+async fn h3_tcp_bare_fin_forwards_eof() {
+    common::set_up_logger();
+    let endpoint_address = common::make_endpoint_address();
+
+    let client_task = async {
+        let server_address = run_tcp_server_until_eof();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        let mut conn =
+            common::Http3Session::connect(&endpoint_address, common::MAIN_DOMAIN_NAME, None).await;
+
+        let (response, _) = conn
+            .exchange(
+                Request::connect(server_address.to_string())
+                    .body(common::EmptyBody::new())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(response.status, http::StatusCode::OK);
+
+        conn.send(common::make_stream_of_chunks(16 * 1024, None))
+            .await;
+
+        // Wait until the destination has received the data. At this point the
+        // endpoint's relay reader has drained the request body and is parked on
+        // `readable_event_rx`, which is the state where a bare FIN used to be lost.
+        let mut ack = [0; 1];
+        assert_eq!(conn.recv(&mut ack).await, 1, "expected the data ack");
+        assert_eq!(ack[0], 2);
+
+        // Give the relay reader time to drain the body and park on the
+        // readability channel before the bare FIN arrives.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        // Finish the send side with a separate empty STREAM frame carrying FIN,
+        // rather than a FIN flag on the last data frame.
+        conn.send_fin();
+
+        assert_eq!(conn.recv(&mut ack).await, 1, "expected the EOF ack");
+        assert_eq!(ack[0], 1);
+        assert_eq!(
+            conn.recv(&mut ack).await,
+            0,
+            "the endpoint must forward the upstream EOF"
+        );
+    };
+
+    tokio::select! {
+        _ = common::run_endpoint(&endpoint_address) => unreachable!(),
+        _ = client_task => (),
+        _ = tokio::time::sleep(Duration::from_secs(10)) => panic!("Timed out"),
+    }
+}
+
+#[tokio::test]
 async fn h3_udp_download() {
     common::set_up_logger();
     let endpoint_address = common::make_endpoint_address();
@@ -480,6 +535,54 @@ async fn make_h2_tunnel(
     .boxed();
 
     (conn_driver, exchange)
+}
+
+fn run_tcp_server_until_eof() -> SocketAddr {
+    let server = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let _ = server.set_nonblocking(true);
+    let server_addr = server.local_addr().unwrap();
+
+    thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let server = TcpListener::from_std(server).unwrap();
+            let (mut socket, peer) = server.accept().await.unwrap();
+            info!("New connection from {}", peer);
+
+            let mut total = 0;
+            let mut buf = [0; 64 * 1024];
+            while total < 16 * 1024 {
+                match socket.read(&mut buf).await.unwrap() {
+                    0 => break,
+                    n => total += n,
+                }
+            }
+            info!("Received {} bytes of data", total);
+
+            // Tell the client that the data (but not the FIN yet) reached the
+            // destination, so it can send FIN only after the relay reader has
+            // drained the body and parked.
+            socket.write_all(&[2]).await.unwrap();
+            socket.flush().await.unwrap();
+
+            loop {
+                match socket.read(&mut buf).await.unwrap() {
+                    0 => break,
+                    n => total += n,
+                }
+            }
+            info!("Received EOF after {} bytes", total);
+
+            // ACK only after the client's half-close reached the destination.
+            socket.write_all(&[1]).await.unwrap();
+            socket.flush().await.unwrap();
+        });
+    });
+
+    server_addr
 }
 
 fn run_tcp_server(is_download: bool) -> SocketAddr {

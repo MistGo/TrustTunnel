@@ -217,15 +217,10 @@ async fn handle_stream(
         .and_then(|x| x.parse::<usize>().ok());
 
     // A response to `HEAD` carries the `Content-Length` of the corresponding GET but no
-    // body, and 204/304 responses never have a body either. Do not wait for or forward
-    // body bytes: `remaining` would never reach zero and the client would get no headers
-    // at all (most visible over HTTP/3). See #173.
-    let body_allowed = request.request().method != http::Method::HEAD
-        && !matches!(
-            response.status,
-            http::StatusCode::NO_CONTENT | http::StatusCode::NOT_MODIFIED
-        );
-    if !body_allowed {
+    // body, and 1xx/204/205/304 responses never have a body either. Do not wait for or
+    // forward body bytes: `remaining` would never reach zero and the client would get no
+    // headers at all (most visible over HTTP/3). See #173.
+    if http_codec::response_has_no_body(&request.request().method, Some(response.status.as_u16())) {
         log_id!(
             trace,
             log_id,

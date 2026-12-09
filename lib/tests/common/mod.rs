@@ -665,6 +665,26 @@ impl Http3Session {
         Self::flush_quic_data(&self.socket, &mut self.quic_conn);
     }
 
+    /// Finish the request stream with an empty STREAM frame carrying FIN.
+    ///
+    /// This is the "bare FIN" case: the client has already sent its data, and the
+    /// end of the send side arrives as a separate frame instead of a flag on the
+    /// last data frame. QUIC permits it, and the endpoint must still forward EOF.
+    pub fn send_fin(&mut self) {
+        let stream_id = self.stream_id();
+        match self
+            .h3_conn
+            .send_body(&mut self.quic_conn, stream_id, &[], true)
+        {
+            Ok(_) => (),
+            Err(h3::Error::Done) => {
+                Self::flush_quic_data(&self.socket, &mut self.quic_conn);
+            }
+            Err(e) => panic!("Failed to finish stream: {}", e),
+        }
+        Self::flush_quic_data(&self.socket, &mut self.quic_conn);
+    }
+
     pub async fn recv(&mut self, buf: &mut [u8]) -> usize {
         let ret = loop {
             Self::read_out_socket(&self.socket, &mut self.quic_conn);

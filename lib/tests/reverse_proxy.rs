@@ -500,6 +500,16 @@ async fn request_handler(
     request: Request<Incoming>,
 ) -> Result<Response<BoxBody<Bytes, Infallible>>, hyper::Error> {
     info!("Received request: {:?}", request);
+
+    // A real origin answers HEAD with the Content-Length of the corresponding GET
+    // and an empty body; make that explicit for the regression test.
+    if request.method() == http::Method::HEAD {
+        return Ok(Response::builder()
+            .header(http::header::CONTENT_LENGTH, RESPONSE_BODY.len())
+            .body(box_body(http_body_util::Empty::<Bytes>::new()))
+            .unwrap());
+    }
+
     Ok(Response::builder()
         .body(box_body(http_body_util::Full::from(RESPONSE_BODY.clone())))
         .unwrap())
