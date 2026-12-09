@@ -205,6 +205,40 @@ async fn path_h3_chunked() {
     }
 }
 
+#[tokio::test]
+async fn path_h3_head_gets_headers() {
+    common::set_up_logger();
+    let endpoint_address = common::make_endpoint_address();
+    let (proxy_address, proxy_task) = run_proxy();
+
+    let client_task = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let (response, body) = path_h3_head_client(&endpoint_address).await;
+        assert_eq!(response.status, http::StatusCode::OK);
+        assert!(body.is_empty(), "HEAD response must not carry a body");
+    };
+    let endpoint_task = run_endpoint(&endpoint_address, &proxy_address, true, None);
+
+    tokio::pin!(client_task);
+    tokio::pin!(proxy_task);
+    tokio::pin!(endpoint_task);
+
+    tokio::select! {
+        _ = &mut endpoint_task => unreachable!(),
+        _ = tokio::time::sleep(Duration::from_secs(10)) => panic!("Timed out"),
+        _ = &mut client_task => (),
+        _ = &mut proxy_task => {
+            tokio::select! {
+                _ = client_task => (),
+                _ = &mut endpoint_task => unreachable!(),
+                _ = tokio::time::sleep(Duration::from_secs(5)) => {
+                    panic!("Client timed out after proxy completed")
+                }
+            }
+        },
+    }
+}
+
 // The reverse proxy server address comes from the endpoint configuration, so it must be
 // reachable even if it belongs to a private network and client connections to private
 // networks are forbidden.
@@ -338,6 +372,22 @@ async fn path_h3_client(endpoint_address: &SocketAddr) -> (http::response::Parts
 
     conn.exchange(
         Request::get(format!(
+            "https://{}:{}/hello/haha",
+            common::MAIN_DOMAIN_NAME,
+            endpoint_address.port()
+        ))
+        .body(common::EmptyBody::new())
+        .unwrap(),
+    )
+    .await
+}
+
+async fn path_h3_head_client(endpoint_address: &SocketAddr) -> (http::response::Parts, Bytes) {
+    let mut conn =
+        common::Http3Session::connect(endpoint_address, common::MAIN_DOMAIN_NAME, None).await;
+
+    conn.exchange(
+        Request::head(format!(
             "https://{}:{}/hello/haha",
             common::MAIN_DOMAIN_NAME,
             endpoint_address.port()

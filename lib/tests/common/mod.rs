@@ -407,12 +407,14 @@ impl Http3Session {
         self.send_request(request).await;
         let response = self.recv_response_with_method(&method).await;
 
-        let content_length = (method == http::Method::CONNECT).then_some(0).or_else(|| {
-            response
-                .headers
-                .get(http::header::CONTENT_LENGTH)
-                .map(|x| x.to_str().unwrap().parse::<usize>().unwrap())
-        });
+        let content_length = (method == http::Method::CONNECT || method == http::Method::HEAD)
+            .then_some(0)
+            .or_else(|| {
+                response
+                    .headers
+                    .get(http::header::CONTENT_LENGTH)
+                    .map(|x| x.to_str().unwrap().parse::<usize>().unwrap())
+            });
         let mut content = BytesMut::with_capacity(content_length.unwrap_or_default());
         while content_length.is_none_or(|x| content.len() < x) {
             let mut buffer = [0; 64 * 1024];

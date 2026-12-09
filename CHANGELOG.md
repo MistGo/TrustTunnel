@@ -16,6 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- [Fix] Reverse proxy: `HEAD` responses (and `204`/`304`) are now sent to the client immediately with an empty body instead of waiting for a body that never arrives. Over HTTP/3 the buffered-body path used to hang until the origin closed the connection, so the client received no headers at all. See [#173](https://github.com/TrustTunnel/TrustTunnel/issues/173).
 - [Fix] SOCKS5 forwarder: UDP replies are now delivered for every UDP association of a client session, not only the first one. Reads use a non-blocking `try_recv()` and treat `WouldBlock` as "nothing to read", so a stale readiness no longer parks the forwarder and starves the other associations. Fixes [#177](https://github.com/TrustTunnel/TrustTunnel/issues/177), based on [#178](https://github.com/TrustTunnel/TrustTunnel/pull/178).
 - [Fix] HTTP/3: a TCP tunnel whose client half-closes its send side with a bare FIN no longer hangs without forwarding the end-of-stream. The codec now wakes the relay reader when the HTTP/3 request body finishes, so it observes `Eof` instead of waiting for a readability event that never arrives. See [#185](https://github.com/TrustTunnel/TrustTunnel/issues/185).
 - [Fix] HTTP/3 responses that allow content, including `Content-Length: 0` error responses, no longer stall without EOF when packet loss occurs near the end of the response. The endpoint queues the final close as an empty DATA frame with FIN and retries until send capacity is available.

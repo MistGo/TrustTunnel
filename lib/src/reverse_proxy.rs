@@ -215,6 +215,28 @@ async fn handle_stream(
         .get(http::header::CONTENT_LENGTH)
         .and_then(|x| x.to_str().ok())
         .and_then(|x| x.parse::<usize>().ok());
+
+    // A response to `HEAD` carries the `Content-Length` of the corresponding GET but no
+    // body, and 204/304 responses never have a body either. Do not wait for or forward
+    // body bytes: `remaining` would never reach zero and the client would get no headers
+    // at all (most visible over HTTP/3). See #173.
+    let body_allowed = request.request().method != http::Method::HEAD
+        && !matches!(
+            response.status,
+            http::StatusCode::NO_CONTENT | http::StatusCode::NOT_MODIFIED
+        );
+    if !body_allowed {
+        log_id!(
+            trace,
+            log_id,
+            "Bodyless response, sending headers only: status={}, method={}",
+            response.status,
+            request.request().method
+        );
+        respond.send_response(response, true)?;
+        return Ok(());
+    }
+
     // H3 streaming is fragile in practice; buffer reasonably small bodies to avoid truncation.
     if matches!(protocol, Protocol::Http3)
         && content_length.is_some_and(|x| x <= H3_BUFFERED_BODY_LIMIT)
