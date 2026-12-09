@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- QUIC listener: new `[listen_protocols.quic]` settings `cc_algorithm` (`reno`, `cubic`, `bbr`, `bbr2`; default `cubic`) and `discover_pmtu` (default `false`). They expose quiche knobs that were previously unreachable, so operators can switch a lossy path from CUBIC to BBR and enable path MTU discovery. See [#149](https://github.com/TrustTunnel/TrustTunnel/issues/149), based on [#152](https://github.com/TrustTunnel/TrustTunnel/pull/152).
+
 ### Changed
 
 - Authentication failures are now logged at `warn` level, so they are visible at the default `info` log level. SNI rejections and rejected proxy credentials were previously logged at `debug` and produced no output in a default deployment, leaving the operator unable to see failing clients. Credentials and client addresses are not logged. See [#151](https://github.com/TrustTunnel/TrustTunnel/issues/151).
