@@ -452,8 +452,9 @@ async fn run_endpoint(
 async fn run_endpoint_with_forwarded_auth_failures(
     endpoint_address: &SocketAddr,
     proxy_address: &SocketAddr,
+    rules_engine: Option<RulesEngine>,
 ) {
-    let settings = Settings::builder()
+    let mut builder = Settings::builder()
         .listen_address(endpoint_address)
         .unwrap()
         .listen_protocols(ListenProtocolSettings {
@@ -475,9 +476,11 @@ async fn run_endpoint_with_forwarded_auth_failures(
             password: "pass".to_string(),
             max_http2_conns: None,
             max_http3_conns: None,
-        }])
-        .build()
-        .unwrap();
+        }]);
+    if let Some(rules_engine) = rules_engine {
+        builder = builder.rules_engine(rules_engine);
+    }
+    let settings = builder.build().unwrap();
 
     let cert_key_file = common::make_cert_key_file();
     let cert_key_path = cert_key_file.path.to_str().unwrap();
@@ -519,7 +522,45 @@ async fn unauthenticated_connect_is_forwarded_to_origin() {
         );
     };
     let endpoint_task =
-        run_endpoint_with_forwarded_auth_failures(&endpoint_address, &proxy_address);
+        run_endpoint_with_forwarded_auth_failures(&endpoint_address, &proxy_address, None);
+
+    tokio::pin!(client_task);
+    tokio::pin!(proxy_task);
+    tokio::pin!(endpoint_task);
+
+    tokio::select! {
+        _ = &mut endpoint_task => unreachable!(),
+        _ = tokio::time::sleep(Duration::from_secs(10)) => panic!("Timed out"),
+        _ = &mut client_task => (),
+        _ = &mut proxy_task => {
+            tokio::select! {
+                _ = client_task => (),
+                _ = &mut endpoint_task => unreachable!(),
+                _ = tokio::time::sleep(Duration::from_secs(5)) => {
+                    panic!("Client timed out after proxy completed")
+                }
+            }
+        },
+    }
+}
+
+#[tokio::test]
+async fn rules_denied_connection_is_served_decoy() {
+    common::set_up_logger();
+    let endpoint_address = common::make_endpoint_address();
+    let (proxy_address, proxy_task) = run_proxy();
+
+    let client_task = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let (response, body) = path_h1_client(&endpoint_address).await;
+        assert_eq!(response.status, http::StatusCode::OK);
+        assert_body_matches(&body);
+    };
+    let endpoint_task = run_endpoint_with_forwarded_auth_failures(
+        &endpoint_address,
+        &proxy_address,
+        Some(deny_all_rules_engine()),
+    );
 
     tokio::pin!(client_task);
     tokio::pin!(proxy_task);

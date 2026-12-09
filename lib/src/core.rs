@@ -475,7 +475,7 @@ impl Core {
             net_utils::scrub_sni(sni.to_string())
         );
         let core_settings = context.settings.clone();
-        let tls_connection_meta = match context
+        let mut tls_connection_meta = match context
             .tls_demux
             .read()
             .unwrap()
@@ -506,7 +506,25 @@ impl Core {
                 Some(tls_connection_meta.sni.as_str()),
                 &client_id,
             ) {
-                return Err((client_id, deny_reason));
+                // A denied connection must not be distinguishable from the
+                // decoy site: instead of closing TLS (which a real web server
+                // would not do), serve the reverse proxy for this connection.
+                if context
+                    .settings
+                    .reverse_proxy
+                    .as_ref()
+                    .is_some_and(|x| x.forward_unauthenticated)
+                {
+                    log_id!(
+                        debug,
+                        client_id,
+                        "Connection denied by rules ({}); serving the decoy site",
+                        deny_reason
+                    );
+                    tls_connection_meta.channel = net_utils::Channel::ReverseProxy;
+                } else {
+                    return Err((client_id, deny_reason));
+                }
             }
         }
         log_id!(

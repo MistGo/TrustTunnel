@@ -407,7 +407,7 @@ forward_unauthenticated = false
 | `server_address` | String | - | **Required.** Origin server address |
 | `path_mask` | String | - | **Required.** Path prefix for routing (must start with `/`) |
 | `h3_backward_compatibility` | Boolean | `false` | Override HTTP method for H3→H1 translation |
-| `forward_unauthenticated` | Boolean | `false` | Forward requests that fail authentication to the origin server instead of answering with a bare `407`/`404`. Makes the endpoint's failure response identical to the origin's (`nginx`: `400 Bad Request` for `CONNECT`) |
+| `forward_unauthenticated` | Boolean | `false` | Forward requests that fail authentication to the origin server instead of answering with a bare `407`/`404`. Connections denied by `rules.toml` are served the decoy site instead of closing TLS. Makes the endpoint's failure response identical to the origin's (`nginx`: `400 Bad Request` for `CONNECT`) |
 
 The reverse proxy translates HTTP/x traffic to HTTP/1.1 towards the origin server. Translated requests include the `X-Original-Protocol` header (`HTTP1` or `HTTP3`).
 
