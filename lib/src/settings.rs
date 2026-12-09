@@ -514,13 +514,14 @@ pub struct QuicSettings {
     /// whose MTU is smaller.
     #[serde(default = "QuicSettings::default_discover_pmtu")]
     pub(crate) discover_pmtu: bool,
-    /// `SO_SNDBUF` for the QUIC UDP socket, in bytes. The kernel clamps it to
-    /// `net.core.wmem_max`; a tiny default there makes the endpoint drop outgoing
-    /// datagrams under load, which QUIC treats as congestion loss.
+    /// `SO_SNDBUF` for the QUIC UDP socket, in bytes. `0` leaves the OS default
+    /// (`net.core.wmem_default`, clamped by `net.core.wmem_max`). A tiny default
+    /// makes the kernel drop outgoing datagrams under load; raise this if the
+    /// host cannot be tuned with sysctl.
     #[serde(default = "QuicSettings::default_socket_send_buffer_size")]
     pub(crate) socket_send_buffer_size: usize,
-    /// `SO_RCVBUF` for the QUIC UDP socket, in bytes. The kernel clamps it to
-    /// `net.core.rmem_max`.
+    /// `SO_RCVBUF` for the QUIC UDP socket, in bytes. `0` leaves the OS default
+    /// (`net.core.rmem_default`, clamped by `net.core.rmem_max`).
     #[serde(default = "QuicSettings::default_socket_recv_buffer_size")]
     pub(crate) socket_recv_buffer_size: usize,
     /// The capacity of the QUIC multiplexer message queue.
@@ -899,11 +900,11 @@ impl QuicSettings {
     }
 
     pub fn default_socket_send_buffer_size() -> usize {
-        4 * 1024 * 1024
+        0
     }
 
     pub fn default_socket_recv_buffer_size() -> usize {
-        4 * 1024 * 1024
+        0
     }
 
     pub fn default_message_queue_capacity() -> usize {
@@ -1845,8 +1846,8 @@ mod tests {
         let quic = QuicSettings::builder().build();
         assert_eq!(quic.cc_algorithm, "cubic");
         assert!(!quic.discover_pmtu);
-        assert_eq!(quic.socket_send_buffer_size, 4 * 1024 * 1024);
-        assert_eq!(quic.socket_recv_buffer_size, 4 * 1024 * 1024);
+        assert_eq!(quic.socket_send_buffer_size, 0);
+        assert_eq!(quic.socket_recv_buffer_size, 0);
     }
 
     #[test]

@@ -8,11 +8,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
-- QUIC listener: new `[listen_protocols.quic]` settings `cc_algorithm` (`reno`, `cubic`, `bbr`, `bbr2`; default `cubic`) and `discover_pmtu` (default `false`). They expose quiche knobs that were previously unreachable, so operators can switch a lossy path from CUBIC to BBR and enable path MTU discovery. See [#149](https://github.com/TrustTunnel/TrustTunnel/issues/149), based on [#152](https://github.com/TrustTunnel/TrustTunnel/pull/152).
+- QUIC listener: new `[listen_protocols.quic]` settings `cc_algorithm` (`reno`, `cubic`, `bbr`, `bbr2`; default `cubic`) and `discover_pmtu` (default `false`). They expose quiche knobs that were previously unreachable. On a ~70 ms path CUBIC kept download at 15–90 Mbit/s while upload reached 300; switching to `bbr` restored download to 250–300 Mbit/s with no other changes. See [#149](https://github.com/TrustTunnel/TrustTunnel/issues/149), based on [#152](https://github.com/TrustTunnel/TrustTunnel/pull/152).
 
 ### Changed
 
-- QUIC UDP socket now requests a 4 MiB `SO_SNDBUF`/`SO_RCVBUF` (`[listen_protocols.quic]` `socket_send_buffer_size`/`socket_recv_buffer_size`, clamped by `net.core.wmem_max`/`rmem_max`). On hosts with the common 208 KiB default the endpoint silently dropped outgoing datagrams under load, and QUIC interpreted those drops as congestion loss, collapsing download throughput. See [#165](https://github.com/TrustTunnel/TrustTunnel/issues/165).
+- QUIC UDP socket buffers are now configurable (`socket_send_buffer_size`/`socket_recv_buffer_size`, default `0` = leave the OS default). Raising them avoids kernel `EAGAIN` drops on hosts with a tiny `net.core.wmem_default`; they are not required for the CUBIC throughput issue above. See [#165](https://github.com/TrustTunnel/TrustTunnel/issues/165).
 - Authentication failures are now logged at `warn` level, so they are visible at the default `info` log level. SNI rejections and rejected proxy credentials were previously logged at `debug` and produced no output in a default deployment, leaving the operator unable to see failing clients. Credentials and client addresses are not logged. See [#151](https://github.com/TrustTunnel/TrustTunnel/issues/151).
 
 ### Deprecated

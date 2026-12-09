@@ -398,15 +398,18 @@ impl Core {
             if domain == Domain::IPV6 {
                 socket.set_only_v6(false)?;
             }
-            // A tiny `net.core.wmem_default` (208 KiB on many hosts) makes the
-            // kernel drop outgoing datagrams under load, and QUIC interprets
-            // those drops as congestion loss. The kernel clamps the requested
-            // size to `net.core.wmem_max`/`rmem_max`.
-            if let Err(e) = socket.set_send_buffer_size(quic_settings.socket_send_buffer_size) {
-                warn!("Failed to set QUIC UDP send buffer size: {}", e);
+            // A tiny `net.core.wmem_default` (208 KiB on many hosts) can make the
+            // kernel drop outgoing datagrams under load. `0` keeps the OS default;
+            // operators can raise it here when the host cannot be tuned with sysctl.
+            if quic_settings.socket_send_buffer_size > 0 {
+                if let Err(e) = socket.set_send_buffer_size(quic_settings.socket_send_buffer_size) {
+                    warn!("Failed to set QUIC UDP send buffer size: {}", e);
+                }
             }
-            if let Err(e) = socket.set_recv_buffer_size(quic_settings.socket_recv_buffer_size) {
-                warn!("Failed to set QUIC UDP receive buffer size: {}", e);
+            if quic_settings.socket_recv_buffer_size > 0 {
+                if let Err(e) = socket.set_recv_buffer_size(quic_settings.socket_recv_buffer_size) {
+                    warn!("Failed to set QUIC UDP receive buffer size: {}", e);
+                }
             }
             socket.set_nonblocking(true)?;
             socket.bind(&addr.into())?;
