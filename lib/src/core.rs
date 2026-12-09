@@ -384,6 +384,11 @@ impl Core {
 
         let socket = {
             let addr = settings.listen_address;
+            let quic_settings = settings
+                .listen_protocols
+                .quic
+                .as_ref()
+                .expect("QUIC settings checked above");
             let domain = if addr.is_ipv6() {
                 Domain::IPV6
             } else {
@@ -392,6 +397,16 @@ impl Core {
             let socket = Socket::new(domain, Type::DGRAM, Some(SockProtocol::UDP))?;
             if domain == Domain::IPV6 {
                 socket.set_only_v6(false)?;
+            }
+            // A tiny `net.core.wmem_default` (208 KiB on many hosts) makes the
+            // kernel drop outgoing datagrams under load, and QUIC interprets
+            // those drops as congestion loss. The kernel clamps the requested
+            // size to `net.core.wmem_max`/`rmem_max`.
+            if let Err(e) = socket.set_send_buffer_size(quic_settings.socket_send_buffer_size) {
+                warn!("Failed to set QUIC UDP send buffer size: {}", e);
+            }
+            if let Err(e) = socket.set_recv_buffer_size(quic_settings.socket_recv_buffer_size) {
+                warn!("Failed to set QUIC UDP receive buffer size: {}", e);
             }
             socket.set_nonblocking(true)?;
             socket.bind(&addr.into())?;

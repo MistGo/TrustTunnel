@@ -185,6 +185,8 @@ disable_active_migration = true
 enable_early_data = true
 cc_algorithm = "cubic"
 discover_pmtu = false
+socket_send_buffer_size = 4194304
+socket_recv_buffer_size = 4194304
 message_queue_capacity = 4096
 
 # Forward protocol (optional, defaults to direct)
@@ -353,6 +355,8 @@ Configure which protocols the endpoint accepts. At least one protocol must be en
 | `enable_early_data` | Boolean | `true` | Enable 0-RTT early data |
 | `cc_algorithm` | String | `"cubic"` | Congestion control algorithm: `reno`, `cubic`, `bbr`, `bbr2`. Rejected at startup if unknown |
 | `discover_pmtu` | Boolean | `false` | Perform QUIC path MTU discovery. While disabled, datagrams of `send_udp_payload_size` are silently dropped on paths with a smaller MTU |
+| `socket_send_buffer_size` | Integer | `4194304` | `SO_SNDBUF` for the QUIC UDP socket, in bytes (kernel clamps to `net.core.wmem_max`) |
+| `socket_recv_buffer_size` | Integer | `4194304` | `SO_RCVBUF` for the QUIC UDP socket, in bytes (kernel clamps to `net.core.rmem_max`) |
 | `message_queue_capacity` | Integer | `4096` | QUIC multiplexer queue capacity |
 
 ### Forward Protocol Settings

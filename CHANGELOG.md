@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- QUIC UDP socket now requests a 4 MiB `SO_SNDBUF`/`SO_RCVBUF` (`[listen_protocols.quic]` `socket_send_buffer_size`/`socket_recv_buffer_size`, clamped by `net.core.wmem_max`/`rmem_max`). On hosts with the common 208 KiB default the endpoint silently dropped outgoing datagrams under load, and QUIC interpreted those drops as congestion loss, collapsing download throughput. See [#165](https://github.com/TrustTunnel/TrustTunnel/issues/165).
 - Authentication failures are now logged at `warn` level, so they are visible at the default `info` log level. SNI rejections and rejected proxy credentials were previously logged at `debug` and produced no output in a default deployment, leaving the operator unable to see failing clients. Credentials and client addresses are not logged. See [#151](https://github.com/TrustTunnel/TrustTunnel/issues/151).
 
 ### Deprecated

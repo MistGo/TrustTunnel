@@ -514,6 +514,15 @@ pub struct QuicSettings {
     /// whose MTU is smaller.
     #[serde(default = "QuicSettings::default_discover_pmtu")]
     pub(crate) discover_pmtu: bool,
+    /// `SO_SNDBUF` for the QUIC UDP socket, in bytes. The kernel clamps it to
+    /// `net.core.wmem_max`; a tiny default there makes the endpoint drop outgoing
+    /// datagrams under load, which QUIC treats as congestion loss.
+    #[serde(default = "QuicSettings::default_socket_send_buffer_size")]
+    pub(crate) socket_send_buffer_size: usize,
+    /// `SO_RCVBUF` for the QUIC UDP socket, in bytes. The kernel clamps it to
+    /// `net.core.rmem_max`.
+    #[serde(default = "QuicSettings::default_socket_recv_buffer_size")]
+    pub(crate) socket_recv_buffer_size: usize,
     /// The capacity of the QUIC multiplexer message queue.
     /// Decreasing it may cause packet dropping in case the multiplexer cannot keep up the pace.
     /// Increasing it may lead to high memory consumption.
@@ -887,6 +896,14 @@ impl QuicSettings {
 
     pub fn default_discover_pmtu() -> bool {
         false
+    }
+
+    pub fn default_socket_send_buffer_size() -> usize {
+        4 * 1024 * 1024
+    }
+
+    pub fn default_socket_recv_buffer_size() -> usize {
+        4 * 1024 * 1024
     }
 
     pub fn default_message_queue_capacity() -> usize {
@@ -1353,6 +1370,8 @@ impl QuicSettingsBuilder {
                 enable_early_data: QuicSettings::default_enable_early_data(),
                 cc_algorithm: QuicSettings::default_cc_algorithm(),
                 discover_pmtu: QuicSettings::default_discover_pmtu(),
+                socket_send_buffer_size: QuicSettings::default_socket_send_buffer_size(),
+                socket_recv_buffer_size: QuicSettings::default_socket_recv_buffer_size(),
                 message_queue_capacity: QuicSettings::default_message_queue_capacity(),
             },
         }
@@ -1444,6 +1463,18 @@ impl QuicSettingsBuilder {
     /// Set whether to perform path MTU discovery
     pub fn discover_pmtu(mut self, v: bool) -> Self {
         self.settings.discover_pmtu = v;
+        self
+    }
+
+    /// Set the QUIC UDP socket send buffer size in bytes
+    pub fn socket_send_buffer_size(mut self, v: usize) -> Self {
+        self.settings.socket_send_buffer_size = v;
+        self
+    }
+
+    /// Set the QUIC UDP socket receive buffer size in bytes
+    pub fn socket_recv_buffer_size(mut self, v: usize) -> Self {
+        self.settings.socket_recv_buffer_size = v;
         self
     }
 
@@ -1814,6 +1845,8 @@ mod tests {
         let quic = QuicSettings::builder().build();
         assert_eq!(quic.cc_algorithm, "cubic");
         assert!(!quic.discover_pmtu);
+        assert_eq!(quic.socket_send_buffer_size, 4 * 1024 * 1024);
+        assert_eq!(quic.socket_recv_buffer_size, 4 * 1024 * 1024);
     }
 
     #[test]
