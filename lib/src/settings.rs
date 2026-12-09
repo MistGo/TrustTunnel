@@ -310,6 +310,15 @@ pub struct TlsHostsSettings {
     #[serde(default)]
     pub(crate) subscription_hosts: Vec<TlsHostInfo>,
 
+    /// Hostname whose certificate is presented for client hellos carrying an
+    /// SNI that matches no configured host, and whose reverse proxy serves the
+    /// request. This makes the endpoint answer probes with the same TLS
+    /// certificate and HTTP response as the decoy site instead of dropping the
+    /// connection. Requires the host to be present in `reverse_proxy_hosts` or
+    /// `main_hosts`, and `[reverse_proxy]` to be configured.
+    #[serde(default)]
+    pub(crate) catch_all_sni: Option<String>,
+
     /// Whether an instance was built through a [`TlsSettingsBuilder`].
     /// This flag is a workaround for absence of the ability to validate
     /// the deserialized structure.
@@ -333,6 +342,12 @@ pub struct ReverseProxySettings {
     /// and its path is `/` or matches [`ReverseProxySettings.path_mask`]
     #[serde(default)]
     pub(crate) h3_backward_compatibility: bool,
+    /// Forward requests that fail authentication to the reverse proxy origin
+    /// instead of answering with a bare `407`/`404`. The origin then returns
+    /// its own response (nginx: `400 Bad Request` for `CONNECT`), so an active
+    /// prober cannot distinguish the endpoint from the site it fronts.
+    #[serde(default)]
+    pub(crate) forward_unauthenticated: bool,
 }
 
 /// The set of connection forwarder settings
@@ -1195,6 +1210,7 @@ impl TlsSettingsBuilder {
                 speedtest_hosts: Default::default(),
                 reverse_proxy_hosts: Default::default(),
                 subscription_hosts: Default::default(),
+                catch_all_sni: None,
                 built: true,
             },
         }
@@ -1246,6 +1262,13 @@ impl TlsSettingsBuilder {
     /// Only makes sense if the subscription is set up.
     pub fn subscription_hosts(mut self, hosts: Vec<TlsHostInfo>) -> Self {
         self.settings.subscription_hosts = hosts;
+        self
+    }
+
+    /// Set the host whose certificate and reverse proxy answer unknown SNIs.
+    /// The host must be present in `reverse_proxy_hosts` or `main_hosts`.
+    pub fn catch_all_sni(mut self, hostname: impl Into<String>) -> Self {
+        self.settings.catch_all_sni = Some(hostname.into());
         self
     }
 }
@@ -1493,6 +1516,7 @@ impl ReverseProxySettingsBuilder {
                 server_address: (Ipv4Addr::UNSPECIFIED, 0).into(),
                 path_mask: Default::default(),
                 h3_backward_compatibility: false,
+                forward_unauthenticated: false,
             },
         }
     }
@@ -1525,6 +1549,12 @@ impl ReverseProxySettingsBuilder {
     /// and its path is `/` or matches [`ReverseProxySettings.path_mask`]
     pub fn h3_backward_compatibility(mut self, v: bool) -> Self {
         self.settings.h3_backward_compatibility = v;
+        self
+    }
+
+    /// Forward requests that fail authentication to the origin server
+    pub fn forward_unauthenticated(mut self, v: bool) -> Self {
+        self.settings.forward_unauthenticated = v;
         self
     }
 }
@@ -1867,6 +1897,19 @@ mod tests {
         let quic: QuicSettings = serde_json::from_str("{}").unwrap();
         assert_eq!(quic.cc_algorithm, QuicSettings::default_cc_algorithm());
         assert!(!quic.discover_pmtu);
+    }
+
+    #[test]
+    fn reverse_proxy_forward_unauthenticated_is_parsed() {
+        let rp: ReverseProxySettings = serde_json::from_str(
+            r#"{"server_address":"127.0.0.1:8080","path_mask":"/","forward_unauthenticated":true}"#,
+        )
+        .unwrap();
+        assert!(rp.forward_unauthenticated);
+
+        let default_rp: ReverseProxySettings =
+            serde_json::from_str(r#"{"server_address":"127.0.0.1:8080","path_mask":"/"}"#).unwrap();
+        assert!(!default_rp.forward_unauthenticated);
     }
 
     #[test]

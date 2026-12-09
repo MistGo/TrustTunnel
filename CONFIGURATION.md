@@ -198,6 +198,7 @@ direct = {}
 # server_address = "127.0.0.1:8080"
 # path_mask = "/api"
 # h3_backward_compatibility = false
+# forward_unauthenticated = false
 
 # ICMP settings (optional, requires superuser)
 # [icmp]
@@ -240,6 +241,10 @@ private_key_path = "certs/key.pem"
 # hostname = "api.example.com"
 # cert_chain_path = "certs/cert.pem"
 # private_key_path = "certs/key.pem"
+
+# Host whose certificate and reverse proxy answer client hellos with an
+# unknown SNI (optional, requires reverse_proxy and the host above)
+# catch_all_sni = "api.example.com"
 
 # Subscription hosts (optional, requires [subscription] in main settings)
 # [[subscription_hosts]]
@@ -394,6 +399,7 @@ Optional. Enables TLS termination and HTTP protocol translation.
 server_address = "127.0.0.1:8080"
 path_mask = "/api"
 h3_backward_compatibility = false
+forward_unauthenticated = false
 ```
 
 | Setting | Type | Default | Description |
@@ -401,6 +407,7 @@ h3_backward_compatibility = false
 | `server_address` | String | - | **Required.** Origin server address |
 | `path_mask` | String | - | **Required.** Path prefix for routing (must start with `/`) |
 | `h3_backward_compatibility` | Boolean | `false` | Override HTTP method for H3→H1 translation |
+| `forward_unauthenticated` | Boolean | `false` | Forward requests that fail authentication to the origin server instead of answering with a bare `407`/`404`. Makes the endpoint's failure response identical to the origin's (`nginx`: `400 Bad Request` for `CONNECT`) |
 
 The reverse proxy translates HTTP/x traffic to HTTP/1.1 towards the origin server. Translated requests include the `X-Original-Protocol` header (`HTTP1` or `HTTP3`).
 
@@ -522,6 +529,7 @@ filtering.
     - `GET /Nmb.bin` (N=1-100): Download N megabytes
     - `POST /upload.html`: Upload test (up to 120 MB)
 - **`reverse_proxy_hosts`** - Forward to reverse proxy server (requires `[reverse_proxy]`)
+- **`catch_all_sni`** - Host whose certificate and reverse proxy answer unknown SNIs (optional, requires `[reverse_proxy]`)
 - **`subscription_hosts`** - Serve the subscription JSON on a dedicated host (requires `[subscription]`)
 
 ---

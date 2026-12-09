@@ -106,6 +106,7 @@ pub(crate) struct TlsDemux {
     subscription_hosts: HashMap<String, Host>,
     enabled_protocols: SmallVec<[Protocol; 3]>,
     allowed_sni_to_main_host: HashMap<String, String>,
+    catch_all_sni: Option<String>,
 }
 
 impl Protocol {
@@ -213,14 +214,29 @@ impl TlsDemux {
             })
             .collect();
 
+        let reverse_proxy_hosts: HashMap<String, Host> = match settings.reverse_proxy {
+            None => Default::default(),
+            Some(_) => make_hosts!(tls_settings.reverse_proxy_hosts)?,
+        };
+        let catch_all_sni = tls_settings.catch_all_sni.clone();
+        if let Some(name) = &catch_all_sni {
+            if !reverse_proxy_hosts.contains_key(name) && !main_hosts.contains_key(name) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "catch_all_sni host {:?} is not configured in reverse_proxy_hosts/main_hosts",
+                        name
+                    ),
+                ));
+            }
+        }
+
         Ok(Self {
             main_hosts,
             ping_hosts: make_hosts!(tls_settings.ping_hosts)?,
             speedtest_hosts: make_hosts!(tls_settings.speedtest_hosts)?,
-            reverse_proxy_hosts: match settings.reverse_proxy {
-                None => Default::default(),
-                Some(_) => make_hosts!(tls_settings.reverse_proxy_hosts)?,
-            },
+            reverse_proxy_hosts,
+            catch_all_sni,
             subscription_hosts: match settings.subscription {
                 None => Default::default(),
                 Some(_) => make_hosts!(tls_settings.subscription_hosts)?,
@@ -336,6 +352,18 @@ impl TlsDemux {
                 host,
                 None,
             )
+        } else if let Some(name) = &self.catch_all_sni {
+            let host = self
+                .reverse_proxy_hosts
+                .get(name)
+                .or_else(|| self.main_hosts.get(name))
+                .expect("catch_all_sni host is validated in TlsDemux::new");
+            (
+                self.select_enabled_protocol(parsed_alpn.iter(), alpn)?,
+                Channel::ReverseProxy,
+                host,
+                None,
+            )
         } else {
             return Err(format!("Unexpected SNI {}", sni));
         };
@@ -399,6 +427,7 @@ mod tests {
             server_address: "0.0.0.0:0".to_socket_addrs().unwrap().next().unwrap(),
             path_mask: Default::default(),
             h3_backward_compatibility: Default::default(),
+            forward_unauthenticated: Default::default(),
         }
     }
 
@@ -795,6 +824,38 @@ mod tests {
                 TEST_HOST.to_string(),
             )
             .unwrap_err();
+    }
+
+    #[test]
+    fn catch_all_sni_falls_back_to_reverse_proxy() {
+        let mut settings = Settings::default();
+        settings.reverse_proxy = Some(dummy_reverse_proxy_settings());
+
+        let mut tls_settings = TlsHostsSettings::default();
+        tls_settings.reverse_proxy_hosts = vec![make_tls_host("decoy.example".to_string())];
+        tls_settings.catch_all_sni = Some("decoy.example".to_string());
+
+        let demux = TlsDemux::new(&settings, &tls_settings).unwrap();
+        let meta = demux
+            .select(
+                [Protocol::Http1.as_alpn().as_bytes()].into_iter(),
+                "unknown.invalid".to_string(),
+            )
+            .unwrap();
+
+        assert_eq!(meta.channel, Channel::ReverseProxy);
+        assert_eq!(meta.sni, "unknown.invalid");
+    }
+
+    #[test]
+    fn catch_all_sni_must_reference_a_configured_host() {
+        let mut settings = Settings::default();
+        settings.reverse_proxy = Some(dummy_reverse_proxy_settings());
+
+        let mut tls_settings = TlsHostsSettings::default();
+        tls_settings.catch_all_sni = Some("missing.example".to_string());
+
+        assert!(TlsDemux::new(&settings, &tls_settings).is_err());
     }
 
     #[test]

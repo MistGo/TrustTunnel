@@ -63,6 +63,9 @@ struct PendingRequest {
     stream: Box<dyn http_codec::Stream>,
     id: log_utils::IdChain<u64>,
     auth_failure_status_code: StatusCode,
+    context: Arc<core::Context>,
+    protocol: Protocol,
+    tls_domain: String,
 }
 
 impl HttpDownstream {
@@ -129,6 +132,9 @@ impl Downstream for HttpDownstream {
                         stream,
                         id: stream_id,
                         auth_failure_status_code,
+                        context,
+                        protocol,
+                        tls_domain: self.tls_domain.clone(),
                     })));
                 }
                 net_utils::Channel::Ping => {
@@ -273,7 +279,6 @@ impl downstream::PendingTcpConnectRequest for TcpConnection {
 
 impl downstream::PendingRequest for PendingRequest {
     type NextState = Option<downstream::PendingDemultiplexedRequest>;
-
     fn promote_to_next_state(self: Box<Self>) -> io::Result<Self::NextState> {
         let request = self.stream.request().request();
 
@@ -310,6 +315,33 @@ impl downstream::PendingRequest for PendingRequest {
     }
 
     fn fail_request(self: Box<Self>, error: tunnel::ConnectionError) {
+        let forward_to_origin = matches!(error, tunnel::ConnectionError::Authentication(_))
+            && self
+                .context
+                .settings
+                .reverse_proxy
+                .as_ref()
+                .is_some_and(|x| x.forward_unauthenticated);
+        if forward_to_origin {
+            let context = self.context.clone();
+            let id = self.id.clone();
+            let protocol = self.protocol;
+            let tls_domain = self.tls_domain.clone();
+            let stream = self.stream;
+            tokio::spawn(async move {
+                if let Err(e) =
+                    reverse_proxy::handle_stream(context, stream, protocol, tls_domain, &id).await
+                {
+                    log_id!(
+                        debug,
+                        id,
+                        "Failed to forward unauthenticated request to the origin: {}",
+                        e
+                    );
+                }
+            });
+            return;
+        }
         fail_request_with_error(self.stream, error, self.auth_failure_status_code);
     }
 }

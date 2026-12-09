@@ -12,7 +12,9 @@ use std::convert::Infallible;
 use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use trusttunnel::authentication::registry_based::Client;
 use trusttunnel::net_utils;
 use trusttunnel::rules::{Rule, RuleAction, RulesConfig, RulesEngine};
 use trusttunnel::settings::{
@@ -447,6 +449,98 @@ async fn run_endpoint(
     common::run_endpoint_with_settings(settings, hosts_settings).await;
 }
 
+async fn run_endpoint_with_forwarded_auth_failures(
+    endpoint_address: &SocketAddr,
+    proxy_address: &SocketAddr,
+) {
+    let settings = Settings::builder()
+        .listen_address(endpoint_address)
+        .unwrap()
+        .listen_protocols(ListenProtocolSettings {
+            http1: Some(Http1Settings::builder().build()),
+            http2: Some(Http2Settings::builder().build()),
+            quic: Some(QuicSettings::builder().build()),
+        })
+        .reverse_proxy(
+            ReverseProxySettings::builder()
+                .server_address(proxy_address)
+                .unwrap()
+                .path_mask("/".to_string())
+                .forward_unauthenticated(true)
+                .build()
+                .unwrap(),
+        )
+        .clients(vec![Client {
+            username: "user".to_string(),
+            password: "pass".to_string(),
+            max_http2_conns: None,
+            max_http3_conns: None,
+        }])
+        .build()
+        .unwrap();
+
+    let cert_key_file = common::make_cert_key_file();
+    let cert_key_path = cert_key_file.path.to_str().unwrap();
+    let hosts_settings = TlsHostsSettings::builder()
+        .main_hosts(vec![TlsHostInfo {
+            hostname: common::MAIN_DOMAIN_NAME.to_string(),
+            cert_chain_path: cert_key_path.to_string(),
+            private_key_path: cert_key_path.to_string(),
+            allowed_sni: vec![],
+        }])
+        .build()
+        .unwrap();
+
+    common::run_endpoint_with_settings(settings, hosts_settings).await;
+}
+
+#[tokio::test]
+async fn unauthenticated_connect_is_forwarded_to_origin() {
+    common::set_up_logger();
+    let endpoint_address = common::make_endpoint_address();
+    let (proxy_address, proxy_task) = run_proxy();
+
+    let client_task = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let mut stream =
+            common::establish_tls_connection(common::MAIN_DOMAIN_NAME, &endpoint_address, None)
+                .await;
+        stream
+            .write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+            .await
+            .unwrap();
+
+        let mut buf = [0; 1024];
+        let n = stream.read(&mut buf).await.unwrap();
+        let response = String::from_utf8_lossy(&buf[..n]);
+        assert!(
+            response.starts_with("HTTP/1.1 400"),
+            "expected the origin's 400, got: {response:?}"
+        );
+    };
+    let endpoint_task =
+        run_endpoint_with_forwarded_auth_failures(&endpoint_address, &proxy_address);
+
+    tokio::pin!(client_task);
+    tokio::pin!(proxy_task);
+    tokio::pin!(endpoint_task);
+
+    tokio::select! {
+        _ = &mut endpoint_task => unreachable!(),
+        _ = tokio::time::sleep(Duration::from_secs(10)) => panic!("Timed out"),
+        _ = &mut client_task => (),
+        _ = &mut proxy_task => {
+            tokio::select! {
+                _ = client_task => (),
+                _ = &mut endpoint_task => unreachable!(),
+                _ = tokio::time::sleep(Duration::from_secs(5)) => {
+                    panic!("Client timed out after proxy completed")
+                }
+            }
+        },
+    }
+}
+
 fn run_proxy() -> (SocketAddr, impl Future<Output = ()>) {
     let server = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let _ = server.set_nonblocking(true);
@@ -500,6 +594,15 @@ async fn request_handler(
     request: Request<Incoming>,
 ) -> Result<Response<BoxBody<Bytes, Infallible>>, hyper::Error> {
     info!("Received request: {:?}", request);
+
+    // A real origin answers `CONNECT` with `400 Bad Request`; the
+    // forward_unauthenticated test relies on that.
+    if request.method() == http::Method::CONNECT {
+        return Ok(Response::builder()
+            .status(http::StatusCode::BAD_REQUEST)
+            .body(box_body(http_body_util::Empty::<Bytes>::new()))
+            .unwrap());
+    }
 
     // A real origin answers HEAD with the Content-Length of the corresponding GET
     // and an empty body; make that explicit for the regression test.
