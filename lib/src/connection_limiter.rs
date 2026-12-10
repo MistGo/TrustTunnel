@@ -66,6 +66,31 @@ impl ConnectionLimiter {
         }
     }
 
+    /// Apply a new client list without dropping the counters of clients that
+    /// are still present. Removed clients lose their entries; their existing
+    /// guards keep working because releasing a missing entry is a no-op.
+    pub fn update_clients(&self, clients: &[Client]) {
+        let mut map = self.clients.lock().unwrap();
+        let mut next = HashMap::with_capacity(clients.len());
+        for client in clients {
+            let key = BASE64_ENGINE.encode(format!("{}:{}", client.username, client.password));
+            let (http2_count, http3_count) = map
+                .remove(&key)
+                .map(|entry| (entry.http2_count, entry.http3_count))
+                .unwrap_or((0, 0));
+            next.insert(
+                key,
+                ClientEntry {
+                    max_http2: client.max_http2_conns,
+                    max_http3: client.max_http3_conns,
+                    http2_count,
+                    http3_count,
+                },
+            );
+        }
+        *map = next;
+    }
+
     /// Try to acquire a connection slot for the given credentials and protocol.
     ///
     /// Returns `Some(guard)` on success — the guard releases the slot on drop.
@@ -277,5 +302,34 @@ mod tests {
         assert!(limiter
             .try_acquire("unknown_creds", Protocol::Http2)
             .is_none());
+    }
+
+    #[test]
+    fn update_clients_keeps_active_counts_and_drops_removed_clients() {
+        let limiter = Arc::new(ConnectionLimiter::new(
+            &[make_client_with_limits("u", "p", Some(1), None)],
+            None,
+            None,
+        ));
+        let key = creds("u", "p");
+        let guard = limiter.try_acquire(&key, Protocol::Http2).unwrap();
+
+        limiter.update_clients(&[make_client_with_limits("u", "p", Some(1), None)]);
+        assert!(
+            limiter.try_acquire(&key, Protocol::Http2).is_none(),
+            "active slot must survive a reload"
+        );
+
+        limiter.update_clients(&[make_client_with_limits("u", "p", Some(2), None)]);
+        let second = limiter.try_acquire(&key, Protocol::Http2).unwrap();
+
+        limiter.update_clients(&[make_client("v", "q")]);
+        assert!(limiter.try_acquire(&key, Protocol::Http2).is_none());
+        assert!(limiter
+            .try_acquire(&creds("v", "q"), Protocol::Http2)
+            .is_some());
+
+        drop(guard);
+        drop(second);
     }
 }

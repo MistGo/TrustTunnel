@@ -111,9 +111,14 @@ impl Tunnel {
         request: &dyn downstream::PendingMultiplexedRequest,
     ) -> Option<String> {
         match &self.authentication_policy {
-            AuthenticationPolicy::Authenticated(source) => {
-                self.context.authenticator.as_ref()?.username(source)
-            }
+            AuthenticationPolicy::Authenticated(source) => self
+                .context
+                .live
+                .read()
+                .unwrap()
+                .authenticator
+                .as_ref()?
+                .username(source),
             AuthenticationPolicy::Default => match request.auth_info() {
                 Ok(Some(source)) => match &source {
                     authentication::Source::ProxyBasic(s) => decode_username(s.as_ref()),
@@ -183,15 +188,17 @@ impl Tunnel {
             // sent at least one request, not to idle connections. This is done before spawning
             // so the guard lifetime matches the tunnel, not an individual request task.
             if self.connection_guard.is_none() {
-                if let Some(limiter) = self.context.connection_limiter.as_ref() {
+                let (authenticator, connection_limiter) = {
+                    let live = self.context.live.read().unwrap();
+                    (live.authenticator.clone(), live.connection_limiter.clone())
+                };
+                if let Some(limiter) = connection_limiter.as_ref() {
                     let auth_info = request
                         .auth_info()
                         .map(|x| x.map(authentication::Source::into_owned));
                     let protocol = self.downstream.protocol();
                     if let Ok(Some(source)) = auth_info {
-                        let authenticated = self
-                            .context
-                            .authenticator
+                        let authenticated = authenticator
                             .as_ref()
                             .map(|a| a.authenticate(&source, &self.id) == Status::Pass)
                             .unwrap_or(false);
@@ -244,7 +251,7 @@ impl Tunnel {
                 let forwarder_auth = match (
                     auth_info_result.as_ref().cloned(),
                     authentication_policy,
-                    context.authenticator.clone(),
+                    context.live.read().unwrap().authenticator.clone(),
                 ) {
                     (Ok(Some(source)), _, Some(authenticator)) => {
                         match authenticator.authenticate(&source, &log_id) {

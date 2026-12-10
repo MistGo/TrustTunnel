@@ -362,12 +362,13 @@ system CAs (the check is skipped when `--subscription-url` overrides the URL).
 Note that a deep link carrying a subscription URL embeds
 HTTP Basic Auth credentials; treat such links as secrets.
 
-The `[subscription]` section and the TLS hosts are hot-reloaded on `SIGHUP`.
-The `[subscription]` section cannot be added or removed by reload; toggle its
-`enabled` flag instead (a restart changes its presence). The new configuration
-is validated and applied atomically; if it fails to parse or validate, the
-previous configuration is kept. See
-[CONFIGURATION.md](CONFIGURATION.md#subscription-settings) for the full
+The `[subscription]` section, the TLS hosts, `credentials.toml` and `rules.toml`
+are hot-reloaded on `SIGHUP`. The `[subscription]` section cannot be added or
+removed by reload; toggle its `enabled` flag instead (a restart changes its
+presence). Each part is validated and applied independently; if it fails to
+parse or validate, the previous configuration is kept. Established tunnels are
+not dropped by a reload. See
+[CONFIGURATION.md](CONFIGURATION.md#runtime-configuration) for the full
 reference.
 
 Both formats contain all necessary information to connect to the endpoint. See the

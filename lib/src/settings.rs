@@ -1718,23 +1718,24 @@ where
         )
     })?;
 
-    let clients: Document = content.parse().map_err(|e| {
-        serde::de::Error::invalid_value(
-            serde::de::Unexpected::Other(&format!(
-                "Couldn't parse file: path={} error={}",
-                path, e
-            )),
-            &"A TOML-formatted file",
-        )
-    })?;
+    parse_clients_file(&content).map_err(serde::de::Error::custom)
+}
 
-    let res: Vec<Client> = clients
+/// Parse credentials file contents into a client list.
+///
+/// Shared by the settings deserializer, the SIGHUP reload path and
+/// `--check-config`, so all three agree on what a valid credentials file is.
+pub fn parse_clients_file(content: &str) -> Result<Vec<Client>, String> {
+    let clients: Document = content
+        .parse()
+        .map_err(|e| format!("Couldn't parse the credentials file: {e}"))?;
+
+    let entries = clients
         .get("client")
         .and_then(Item::as_array_of_tables)
-        .ok_or(serde::de::Error::invalid_value(
-            serde::de::Unexpected::Other("Not an array of clients"),
-            &"An array of clients",
-        ))?
+        .ok_or_else(|| "Not an array of clients".to_string())?;
+
+    entries
         .iter()
         .enumerate()
         .map(|(idx, x)| {
@@ -1742,16 +1743,10 @@ where
             let password = demangle_toml_string(x["password"].to_string());
 
             if username.is_empty() {
-                return Err(serde::de::Error::custom(format!(
-                    "Client #{}: username cannot be empty",
-                    idx + 1
-                )));
+                return Err(format!("Client #{}: username cannot be empty", idx + 1));
             }
             if password.is_empty() {
-                return Err(serde::de::Error::custom(format!(
-                    "Client #{}: password cannot be empty",
-                    idx + 1
-                )));
+                return Err(format!("Client #{}: password cannot be empty", idx + 1));
             }
 
             let max_http2_conns = x
@@ -1770,9 +1765,17 @@ where
                 max_http3_conns,
             })
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect()
+}
 
-    Ok(res)
+/// Read and parse a credentials file.
+///
+/// Strict on purpose: the SIGHUP reload keeps the previous client list when a
+/// file cannot be read or parsed, and `--check-config` reports the error.
+pub fn read_clients_file(path: &Path) -> Result<Vec<Client>, String> {
+    let content = std::fs::read_to_string(path)
+        .map_err(|e| format!("Couldn't read file: path={} error={}", path.display(), e))?;
+    parse_clients_file(&content)
 }
 
 fn deserialize_rules<'de, D>(deserializer: D) -> Result<Option<rules::RulesEngine>, D::Error>
@@ -1799,61 +1802,115 @@ where
         }
     };
 
-    let rules_doc: Document = match content.parse() {
-        Ok(doc) => doc,
+    match parse_rules_content(&content) {
+        Ok(engine) => Ok(Some(engine)),
         Err(e) => {
-            eprintln!("Warning: Could not parse rules file '{}': {}. Defaulting to allow all connections.", path, e);
-            return Ok(Some(rules::RulesEngine::default_allow()));
+            eprintln!(
+                "Warning: Could not parse rules file '{}': {}. Defaulting to allow all connections.",
+                path, e
+            );
+            Ok(Some(rules::RulesEngine::default_allow()))
         }
+    }
+}
+
+/// Parse rules file contents into a rules engine.
+///
+/// Shared by the settings deserializer, the SIGHUP reload path and
+/// `--check-config`. Invalid rules are rejected instead of being dropped
+/// silently: a typo in `action` must not turn a deny rule into an absent one.
+pub fn parse_rules_file(content: &str) -> Result<rules::RulesEngine, String> {
+    parse_rules_content(content)
+}
+
+/// Read and parse a rules file.
+///
+/// Strict on purpose: the SIGHUP reload keeps the previous rules when the file
+/// cannot be read or parsed, and `--check-config` reports the error.
+pub fn read_rules_file(path: &Path) -> Result<rules::RulesEngine, String> {
+    let content = std::fs::read_to_string(path)
+        .map_err(|e| format!("Couldn't read rules file '{}': {}", path.display(), e))?;
+    parse_rules_file(&content)
+}
+
+fn parse_rules_content(content: &str) -> Result<rules::RulesEngine, String> {
+    let rules_doc: Document = content
+        .parse()
+        .map_err(|e| format!("Couldn't parse the rules file: {e}"))?;
+
+    let Some(rules_array) = rules_doc.get("rule").and_then(Item::as_array_of_tables) else {
+        return Ok(rules::RulesEngine::from_config(rules::RulesConfig {
+            rule: vec![],
+        }));
     };
 
-    let rules_config = match rules_doc.get("rule").and_then(Item::as_array_of_tables) {
-        Some(rules_array) => {
-            let rules: Vec<rules::Rule> = rules_array
-                .iter()
-                .filter_map(|rule_table| {
-                    let cidr = rule_table
-                        .get("cidr")
-                        .and_then(Item::as_str)
-                        .map(|s| s.to_string());
+    let mut parsed = Vec::with_capacity(rules_array.len());
+    for (idx, table) in rules_array.iter().enumerate() {
+        let number = idx + 1;
 
-                    let client_random_prefix = rule_table
-                        .get("client_random_prefix")
-                        .and_then(Item::as_str)
-                        .map(|s| s.to_string());
+        let cidr = table.get("cidr").and_then(Item::as_str).map(str::to_string);
+        let client_random_prefix = table
+            .get("client_random_prefix")
+            .and_then(Item::as_str)
+            .map(str::to_string);
+        let client_random_auth_key = table
+            .get("client_random_auth_key")
+            .and_then(Item::as_str)
+            .map(str::to_string);
 
-                    let client_random_auth_key = rule_table
-                        .get("client_random_auth_key")
-                        .and_then(Item::as_str)
-                        .map(|s| s.to_string());
+        let action = match table.get("action").and_then(Item::as_str) {
+            Some("allow") => rules::RuleAction::Allow,
+            Some("deny") => rules::RuleAction::Deny,
+            Some(other) => {
+                return Err(format!("Rule #{number}: unknown action {other:?}"));
+            }
+            None => return Err(format!("Rule #{number}: action is required")),
+        };
 
-                    let action = rule_table
-                        .get("action")
-                        .and_then(Item::as_str)
-                        .and_then(|s| match s {
-                            "allow" => Some(rules::RuleAction::Allow),
-                            "deny" => Some(rules::RuleAction::Deny),
-                            _ => None,
-                        })?;
-
-                    Some(rules::Rule {
-                        cidr,
-                        client_random_prefix,
-                        client_random_auth_key,
-                        action,
-                    })
-                })
-                .collect();
-
-            rules::RulesConfig { rule: rules }
+        if let Some(cidr) = cidr.as_deref() {
+            cidr.parse::<ipnet::IpNet>()
+                .map_err(|e| format!("Rule #{number}: invalid cidr {cidr:?}: {e}"))?;
         }
-        None => {
-            // No rules array found, create empty config
-            rules::RulesConfig { rule: vec![] }
+
+        if let Some(prefix) = client_random_prefix.as_deref() {
+            validate_hex_prefix(prefix).map_err(|e| format!("Rule #{number}: {e}"))?;
         }
+
+        if let Some(key) = client_random_auth_key.as_deref() {
+            if !rules::is_valid_hex(key) {
+                return Err(format!(
+                    "Rule #{number}: client_random_auth_key must be hex"
+                ));
+            }
+        }
+
+        parsed.push(rules::Rule {
+            cidr,
+            client_random_prefix,
+            client_random_auth_key,
+            action,
+        });
+    }
+
+    Ok(rules::RulesEngine::from_config(rules::RulesConfig {
+        rule: parsed,
+    }))
+}
+
+fn validate_hex_prefix(value: &str) -> Result<(), String> {
+    let (prefix, mask) = match value.split_once('/') {
+        Some((prefix, mask)) => (prefix, Some(mask)),
+        None => (value, None),
     };
-
-    Ok(Some(rules::RulesEngine::from_config(rules_config)))
+    if !rules::is_valid_hex(prefix) {
+        return Err(format!("invalid client_random_prefix {value:?}"));
+    }
+    if let Some(mask) = mask {
+        if !rules::is_valid_hex(mask) {
+            return Err(format!("invalid client_random_prefix mask {value:?}"));
+        }
+    }
+    Ok(())
 }
 
 fn demangle_toml_string(x: String) -> String {
@@ -2092,5 +2149,86 @@ mod tests {
             settings.validate().unwrap_err(),
             ValidationError::Subscription(_)
         ));
+    }
+
+    #[test]
+    fn parse_clients_file_reads_clients_and_limits() {
+        let clients = parse_clients_file(
+            r#"
+[[client]]
+username = "alice"
+password = "s3cret"
+max_http2_conns = 2
+
+[[client]]
+username = "bob"
+password = "hunter2"
+"#,
+        )
+        .unwrap();
+
+        assert_eq!(clients.len(), 2);
+        assert_eq!(clients[0].username, "alice");
+        assert_eq!(clients[0].password, "s3cret");
+        assert_eq!(clients[0].max_http2_conns, Some(2));
+        assert_eq!(clients[0].max_http3_conns, None);
+        assert_eq!(clients[1].username, "bob");
+    }
+
+    #[test]
+    fn parse_clients_file_rejects_empty_username() {
+        let Err(error) = parse_clients_file("[[client]]\nusername = \"\"\npassword = \"x\"\n")
+        else {
+            panic!("expected an error");
+        };
+        assert!(error.contains("username cannot be empty"), "{error}");
+    }
+
+    #[test]
+    fn parse_rules_file_accepts_valid_rules() {
+        let engine = parse_rules_file(
+            r#"
+[[rule]]
+cidr = "192.168.0.0/16"
+action = "deny"
+
+[[rule]]
+client_random_auth_key = "00112233445566778899aabbccddeeff"
+action = "allow"
+
+[[rule]]
+client_random_prefix = "a0b0/f0f0"
+action = "allow"
+"#,
+        )
+        .unwrap();
+
+        assert_eq!(engine.config().rule.len(), 3);
+    }
+
+    #[test]
+    fn parse_rules_file_rejects_unknown_action() {
+        let error =
+            parse_rules_file("[[rule]]\ncidr = \"10.0.0.0/8\"\naction = \"denied\"\n").unwrap_err();
+        assert!(error.contains("unknown action"), "{error}");
+    }
+
+    #[test]
+    fn parse_rules_file_rejects_invalid_cidr_and_prefix() {
+        let cidr =
+            parse_rules_file("[[rule]]\ncidr = \"10.0.0.0/33\"\naction = \"deny\"\n").unwrap_err();
+        assert!(cidr.contains("invalid cidr"), "{cidr}");
+
+        let prefix =
+            parse_rules_file("[[rule]]\nclient_random_prefix = \"zz\"\naction = \"allow\"\n")
+                .unwrap_err();
+        assert!(prefix.contains("client_random_prefix"), "{prefix}");
+    }
+
+    #[test]
+    fn read_rules_file_reports_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = read_rules_file(&dir.path().join("rules.toml")).unwrap_err();
+        assert!(error.contains("Couldn't read rules file"), "{error}");
     }
 }

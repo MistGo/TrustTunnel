@@ -44,6 +44,7 @@ pub struct RulesConfig {
 }
 
 /// Rule evaluation engine
+#[derive(Clone, Debug)]
 pub struct RulesEngine {
     rules: RulesConfig,
 }

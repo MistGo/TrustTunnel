@@ -1,3 +1,4 @@
+use crate::authentication::registry_based::{Client, RegistryBasedAuthenticator};
 use crate::connection_limiter::ConnectionLimiter;
 use crate::direct_forwarder::DirectForwarder;
 use crate::forwarder::Forwarder;
@@ -69,9 +70,18 @@ impl FatalIoError {
     }
 }
 
+/// Authentication, per-client connection limits and rules, all of which can be
+/// replaced at runtime by a SIGHUP reload without touching the listeners.
+pub(crate) struct LiveState {
+    pub authenticator: Option<Arc<dyn authentication::Authenticator>>,
+    pub connection_limiter: Option<Arc<ConnectionLimiter>>,
+    pub rules_engine: Option<rules::RulesEngine>,
+}
+
 pub(crate) struct Context {
     pub settings: Arc<Settings>,
-    pub authenticator: Option<Arc<dyn authentication::Authenticator>>,
+    /// Reloadable state; take a snapshot before using it on a connection.
+    pub live: Arc<RwLock<LiveState>>,
     pub(crate) subscription:
         Arc<std::sync::RwLock<Option<crate::subscription::SubscriptionConfig>>>,
     tls_demux: Arc<RwLock<TlsDemux>>,
@@ -84,7 +94,6 @@ pub(crate) struct Context {
     pub metrics: Arc<Metrics>,
     next_client_id: Arc<AtomicU64>,
     next_tunnel_id: Arc<AtomicU64>,
-    pub connection_limiter: Option<Arc<ConnectionLimiter>>,
 }
 
 impl Context {
@@ -117,21 +126,7 @@ impl Core {
 
         let (fatal_error, _fatal_error_rx) = watch::channel(None);
 
-        let connection_limiter = if settings.default_max_http2_conns_per_client.is_some()
-            || settings.default_max_http3_conns_per_client.is_some()
-            || settings
-                .clients
-                .iter()
-                .any(|c| c.max_http2_conns.is_some() || c.max_http3_conns.is_some())
-        {
-            Some(Arc::new(ConnectionLimiter::new(
-                &settings.clients,
-                settings.default_max_http2_conns_per_client,
-                settings.default_max_http3_conns_per_client,
-            )))
-        } else {
-            None
-        };
+        let connection_limiter = build_connection_limiter(&settings, &settings.clients, None);
 
         let per_client_metrics = settings
             .metrics
@@ -142,7 +137,11 @@ impl Core {
         Ok(Self {
             context: Arc::new(Context {
                 settings: settings.clone(),
-                authenticator,
+                live: Arc::new(RwLock::new(LiveState {
+                    authenticator,
+                    connection_limiter,
+                    rules_engine: settings.rules_engine.clone(),
+                })),
                 subscription: Arc::new(std::sync::RwLock::new(subscription)),
                 tls_demux: Arc::new(RwLock::new(
                     TlsDemux::new(&settings, &tls_hosts_settings)
@@ -159,9 +158,36 @@ impl Core {
                     .map_err(|e| Error::Metrics(e.to_string()))?,
                 next_client_id: Default::default(),
                 next_tunnel_id: Default::default(),
-                connection_limiter,
             }),
         })
+    }
+
+    /// Replaces the client list (credentials and per-client limits) without
+    /// touching listeners or established tunnels.
+    ///
+    /// New connections use the new credentials immediately; sessions that are
+    /// already running keep the snapshot they started with.
+    pub fn reload_clients(&self, clients: Vec<Client>) {
+        let authenticator: Option<Arc<dyn authentication::Authenticator>> = if clients.is_empty() {
+            None
+        } else {
+            Some(Arc::new(RegistryBasedAuthenticator::new(&clients)))
+        };
+
+        let mut live = self.context.live.write().unwrap();
+        let limiter = build_connection_limiter(
+            &self.context.settings,
+            &clients,
+            live.connection_limiter.take(),
+        );
+        live.authenticator = authenticator;
+        live.connection_limiter = limiter;
+    }
+
+    /// Replaces connection filtering rules. Established tunnels are not
+    /// re-evaluated; the new rules apply to connections evaluated afterwards.
+    pub fn reload_rules(&self, engine: rules::RulesEngine) {
+        self.context.live.write().unwrap().rules_engine = Some(engine);
     }
 
     /// Run an endpoint instance inside the caller provided asynchronous runtime.
@@ -246,6 +272,13 @@ impl Core {
             crate::subscription::matching_host(sub, tls_hosts_settings)
                 .map_err(Error::SettingsValidation)?;
         }
+
+        // Build the TLS demultiplexer so that unreadable or mismatched
+        // certificates and keys are reported by --check-config and by the
+        // client-config export instead of only at startup.
+        TlsDemux::new(settings, tls_hosts_settings)
+            .map_err(|e| Error::TlsDemultiplexer(e.to_string()))?;
+
         Ok(())
     }
 
@@ -793,7 +826,8 @@ impl Core {
         sni: Option<&str>,
         log_id: &log_utils::IdChain<u64>,
     ) -> Result<(), String> {
-        if let Some(rules_engine) = &context.settings.rules_engine {
+        let live = context.live.read().unwrap();
+        if let Some(rules_engine) = &live.rules_engine {
             if let Some(ip) = client_ip {
                 let rule_result = rules_engine.evaluate(&ip, client_random, sni);
                 match rule_result {
@@ -829,9 +863,17 @@ impl Core {
         sni_auth_creds: Option<String>,
         tunnel_id: log_utils::IdChain<u64>,
     ) {
+        // Take one snapshot of the reloadable state for this connection: a
+        // SIGHUP reload in the middle of the handshake must not mix old
+        // credentials with new limits.
+        let (authenticator, connection_limiter) = {
+            let live = context.live.read().unwrap();
+            (live.authenticator.clone(), live.connection_limiter.clone())
+        };
+
         // Resolve the username for SNI credentials (if any) so the session counter
         // is labelled correctly from the start.
-        let username_for_counter = match (context.authenticator.as_ref(), sni_auth_creds.as_ref()) {
+        let username_for_counter = match (authenticator.as_ref(), sni_auth_creds.as_ref()) {
             (Some(authenticator), Some(creds)) => {
                 authenticator.username(&authentication::Source::Sni(creds.clone().into()))
             }
@@ -845,20 +887,20 @@ impl Core {
         );
 
         let (authentication_policy, sni_connection_guard) =
-            match context.authenticator.as_ref().zip(sni_auth_creds) {
+            match authenticator.as_ref().zip(sni_auth_creds) {
                 None => (tunnel::AuthenticationPolicy::Default, None),
                 Some((authenticator, credentials)) => {
                     let auth = authentication::Source::Sni(credentials.into());
                     match authenticator.authenticate(&auth, &tunnel_id) {
                         authentication::Status::Pass => {
-                            let guard = context.connection_limiter.as_ref().and_then(|limiter| {
+                            let guard = connection_limiter.as_ref().and_then(|limiter| {
                                 let creds = match &auth {
                                     authentication::Source::Sni(s) => s.as_ref(),
                                     authentication::Source::ProxyBasic(s) => s.as_ref(),
                                 };
                                 limiter.try_acquire(creds, protocol)
                             });
-                            if context.connection_limiter.is_some() && guard.is_none() {
+                            if connection_limiter.is_some() && guard.is_none() {
                                 log_id!(
                                     debug,
                                     tunnel_id,
@@ -926,6 +968,32 @@ impl Core {
     }
 }
 
+fn build_connection_limiter(
+    settings: &Settings,
+    clients: &[Client],
+    previous: Option<Arc<ConnectionLimiter>>,
+) -> Option<Arc<ConnectionLimiter>> {
+    let needed = settings.default_max_http2_conns_per_client.is_some()
+        || settings.default_max_http3_conns_per_client.is_some()
+        || clients
+            .iter()
+            .any(|c| c.max_http2_conns.is_some() || c.max_http3_conns.is_some());
+    if !needed {
+        return None;
+    }
+    match previous {
+        Some(existing) => {
+            existing.update_clients(clients);
+            Some(existing)
+        }
+        None => Some(Arc::new(ConnectionLimiter::new(
+            clients,
+            settings.default_max_http2_conns_per_client,
+            settings.default_max_http3_conns_per_client,
+        ))),
+    }
+}
+
 #[cfg(test)]
 impl Default for Context {
     fn default() -> Self {
@@ -933,7 +1001,11 @@ impl Default for Context {
         let (fatal_error, _fatal_error_rx) = watch::channel(None);
         Self {
             settings: settings.clone(),
-            authenticator: None,
+            live: Arc::new(RwLock::new(LiveState {
+                authenticator: None,
+                connection_limiter: None,
+                rules_engine: None,
+            })),
             subscription: Arc::new(std::sync::RwLock::new(None)),
             tls_demux: Arc::new(RwLock::new(
                 TlsDemux::new(&settings, &settings::TlsHostsSettings::default()).unwrap(),
@@ -944,7 +1016,6 @@ impl Default for Context {
             metrics: Metrics::new(false).unwrap(),
             next_client_id: Default::default(),
             next_tunnel_id: Default::default(),
-            connection_limiter: None,
         }
     }
 }
@@ -1064,5 +1135,93 @@ mod tests {
                 settings::ValidationError::Subscription(_)
             ))
         ));
+    }
+
+    fn test_core() -> Core {
+        let file = crate::utils::make_test_cert_key_file();
+        let path = file.path().to_str().unwrap();
+        let hosts = TlsHostsSettings::builder()
+            .main_hosts(vec![host("vpn.example.com", path)])
+            .build()
+            .unwrap();
+
+        Core::new(settings_with(None), None, hosts, Shutdown::new()).unwrap()
+    }
+
+    fn test_client(username: &str, password: &str, h2: Option<u32>) -> Client {
+        Client {
+            username: username.to_string(),
+            password: password.to_string(),
+            max_http2_conns: h2,
+            max_http3_conns: None,
+        }
+    }
+
+    #[test]
+    fn reload_clients_swaps_the_authenticator() {
+        use base64::engine::general_purpose::STANDARD as BASE64_ENGINE;
+        use base64::Engine;
+
+        let core = test_core();
+        let creds = BASE64_ENGINE.encode("alice:pw");
+        let source = authentication::Source::ProxyBasic(creds.into());
+
+        assert!(core.context.live.read().unwrap().authenticator.is_none());
+
+        core.reload_clients(vec![test_client("alice", "pw", None)]);
+        {
+            let live = core.context.live.read().unwrap();
+            let authenticator = live.authenticator.as_ref().expect("authenticator");
+            assert_eq!(authenticator.username(&source).as_deref(), Some("alice"));
+            assert!(live.connection_limiter.is_none());
+        }
+
+        core.reload_clients(vec![test_client("bob", "pw2", Some(1))]);
+        {
+            let live = core.context.live.read().unwrap();
+            let authenticator = live.authenticator.as_ref().expect("authenticator");
+            assert_eq!(authenticator.username(&source), None);
+            assert!(live.connection_limiter.is_some());
+        }
+
+        core.reload_clients(Vec::new());
+        assert!(core.context.live.read().unwrap().authenticator.is_none());
+    }
+
+    #[test]
+    fn reload_rules_replaces_the_engine() {
+        let core = test_core();
+        let ip: std::net::IpAddr = "10.0.0.1".parse().unwrap();
+
+        let allow = core
+            .context
+            .live
+            .read()
+            .unwrap()
+            .rules_engine
+            .as_ref()
+            .unwrap()
+            .evaluate(&ip, None, None);
+        assert_eq!(allow, rules::RuleEvaluation::Allow);
+
+        core.reload_rules(rules::RulesEngine::from_config(rules::RulesConfig {
+            rule: vec![rules::Rule {
+                cidr: Some("10.0.0.0/8".to_string()),
+                client_random_prefix: None,
+                client_random_auth_key: None,
+                action: rules::RuleAction::Deny,
+            }],
+        }));
+
+        let deny = core
+            .context
+            .live
+            .read()
+            .unwrap()
+            .rules_engine
+            .as_ref()
+            .unwrap()
+            .evaluate(&ip, None, None);
+        assert_eq!(deny, rules::RuleEvaluation::Deny);
     }
 }

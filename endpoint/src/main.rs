@@ -36,6 +36,7 @@ const DNS_UPSTREAM_PARAM_NAME: &str = "dns_upstream";
 const SUBSCRIPTION_URL_PARAM_NAME: &str = "subscription_url";
 const SUBSCRIPTION_ONLY_PARAM_NAME: &str = "subscription_only";
 const TLS_PROFILE_PARAM_NAME: &str = "tls_profile";
+const CHECK_CONFIG_PARAM_NAME: &str = "check_config";
 const SENTRY_DSN_PARAM_NAME: &str = "sentry_dsn";
 const THREADS_NUM_PARAM_NAME: &str = "threads_num";
 const TRUSTTUNNEL_QR_URL: &str = "https://trusttunnel.org/qr.html";
@@ -136,12 +137,12 @@ fn main() {
                 .help("The number of worker threads. If not specified, set to the number of CPUs on the machine."),
             clap::Arg::new(SETTINGS_PARAM_NAME)
                 .action(clap::ArgAction::Set)
-                .required_unless_present_any([VERSION_PARAM_NAME, SETUP_WIZARD_PARAM_NAME])
+                .required_unless_present_any([VERSION_PARAM_NAME, SETUP_WIZARD_PARAM_NAME, CHECK_CONFIG_PARAM_NAME])
                 .help("Path to a settings file"),
             clap::Arg::new(TLS_HOSTS_SETTINGS_PARAM_NAME)
                 .action(clap::ArgAction::Set)
-                .required_unless_present_any([VERSION_PARAM_NAME, SETUP_WIZARD_PARAM_NAME])
-                .help("Path to a file containing TLS hosts settings. Sending SIGHUP to the process causes reloading the settings."),
+                .required_unless_present_any([VERSION_PARAM_NAME, SETUP_WIZARD_PARAM_NAME, CHECK_CONFIG_PARAM_NAME])
+                .help("Path to a file containing TLS hosts settings. Sending SIGHUP to the process causes reloading the TLS hosts, credentials and rules."),
             clap::Arg::new(CLIENT_CONFIG_PARAM_NAME)
                 .action(clap::ArgAction::Set)
                 .short('c')
@@ -234,6 +235,10 @@ fn main() {
                 .requires(CLIENT_CONFIG_PARAM_NAME)
                 .long("tls-profile")
                 .help("TLS ClientHello fingerprint profile for the exported client config. Omitted when not specified; clients then use the default."),
+            clap::Arg::new(CHECK_CONFIG_PARAM_NAME)
+                .action(clap::ArgAction::SetTrue)
+                .long("check-config")
+                .help("Validate vpn.toml, hosts.toml, credentials.toml and rules.toml without starting the endpoint, then exit. Exit code 0 means the configuration is valid."),
         ])
         .disable_version_flag(true)
         .get_matches();
@@ -248,6 +253,18 @@ fn main() {
     {
         println!("{}", VERSION_STRING);
         return;
+    }
+
+    if args.get_flag(CHECK_CONFIG_PARAM_NAME) {
+        let settings_path = args
+            .get_one::<String>(SETTINGS_PARAM_NAME)
+            .map(String::as_str)
+            .unwrap_or_default();
+        let tls_hosts_path = args
+            .get_one::<String>(TLS_HOSTS_SETTINGS_PARAM_NAME)
+            .map(String::as_str)
+            .unwrap_or_default();
+        std::process::exit(run_check_config(settings_path, tls_hosts_path));
     }
 
     #[cfg(feature = "tracing")]
@@ -757,13 +774,19 @@ fn main() {
                     };
 
                 info!("Reloading subscription settings");
-                let subscription = std::fs::read_to_string(&settings_path).and_then(|contents| {
-                    extract_subscription(&contents).map_err(|e| {
-                        std::io::Error::other(format!(
-                            "Couldn't parse the subscription section: {}",
-                            e
-                        ))
-                    })
+                let settings_contents = match std::fs::read_to_string(&settings_path) {
+                    Ok(contents) => contents,
+                    Err(e) => {
+                        error!(
+                            "Failed to read {}: {}; keeping previous subscription, credentials and rules",
+                            settings_path, e
+                        );
+                        continue;
+                    }
+                };
+
+                let subscription = extract_subscription(&settings_contents).map_err(|e| {
+                    std::io::Error::other(format!("Couldn't parse the subscription section: {}", e))
                 });
                 match subscription {
                     Ok(sub) => {
@@ -782,6 +805,38 @@ fn main() {
                         "Failed to reload subscription settings: {}; keeping previous",
                         e
                     ),
+                }
+
+                info!("Reloading credentials");
+                if let Some(path) =
+                    extract_credentials_file_path(&settings_contents, &settings_path)
+                {
+                    match settings::read_clients_file(&path) {
+                        Ok(clients) => {
+                            core.reload_clients(clients);
+                            info!("Credentials are successfully reloaded");
+                        }
+                        Err(e) => error!(
+                            "Failed to reload credentials from {}: {}; keeping previous",
+                            path.display(),
+                            e
+                        ),
+                    }
+                }
+
+                info!("Reloading connection rules");
+                if let Some(path) = extract_rules_file_path(&settings_contents, &settings_path) {
+                    match settings::read_rules_file(&path) {
+                        Ok(engine) => {
+                            core.reload_rules(engine);
+                            info!("Connection rules are successfully reloaded");
+                        }
+                        Err(e) => error!(
+                            "Failed to reload connection rules from {}: {}; keeping previous",
+                            path.display(),
+                            e
+                        ),
+                    }
                 }
             }
         }
@@ -872,9 +927,21 @@ fn append_allow_rule(rules_path: &Path, client_random_prefix: &str) -> std::io::
 }
 
 fn extract_rules_file_path(settings_contents: &str, settings_path: &str) -> Option<PathBuf> {
+    extract_settings_file_path(settings_contents, settings_path, "rules_file")
+}
+
+fn extract_credentials_file_path(settings_contents: &str, settings_path: &str) -> Option<PathBuf> {
+    extract_settings_file_path(settings_contents, settings_path, "credentials_file")
+}
+
+fn extract_settings_file_path(
+    settings_contents: &str,
+    settings_path: &str,
+    key: &str,
+) -> Option<PathBuf> {
     let value = settings_contents.parse::<toml::Value>().ok()?;
-    let rules_file = value.get("rules_file")?.as_str()?;
-    let path = Path::new(rules_file);
+    let file = value.get(key)?.as_str()?;
+    let path = Path::new(file);
 
     if path.is_absolute() {
         return Some(path.to_path_buf());
@@ -884,6 +951,65 @@ fn extract_rules_file_path(settings_contents: &str, settings_path: &str) -> Opti
         .parent()
         .unwrap_or_else(|| Path::new("."));
     Some(settings_dir.join(path))
+}
+
+/// Validate the configuration without starting the endpoint.
+///
+/// Settings deserialization is strict about credentials but deliberately
+/// lenient about a broken rules file, so rules and credentials are re-read
+/// strictly here.
+fn run_check_config(settings_path: &str, tls_hosts_path: &str) -> i32 {
+    let contents = match std::fs::read_to_string(settings_path) {
+        Ok(contents) => contents,
+        Err(e) => {
+            eprintln!("error: cannot read {settings_path}: {e}");
+            return 1;
+        }
+    };
+
+    let settings: Settings = match toml::from_str(&contents) {
+        Ok(settings) => settings,
+        Err(e) => {
+            eprintln!("error: {settings_path}: {e}");
+            return 1;
+        }
+    };
+
+    let tls_hosts_settings = match read_tls_hosts_settings(Path::new(tls_hosts_path)) {
+        Ok(settings) => settings,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+
+    let mut problems = Vec::new();
+
+    if let Err(e) = Core::check_settings(&settings, &tls_hosts_settings) {
+        problems.push(format!("{e:?}"));
+    }
+
+    if let Some(path) = extract_credentials_file_path(&contents, settings_path) {
+        if let Err(e) = settings::read_clients_file(&path) {
+            problems.push(format!("{}: {e}", path.display()));
+        }
+    }
+
+    if let Some(path) = extract_rules_file_path(&contents, settings_path) {
+        if let Err(e) = settings::read_rules_file(&path) {
+            problems.push(format!("{}: {e}", path.display()));
+        }
+    }
+
+    if problems.is_empty() {
+        println!("Configuration is valid: {settings_path}, {tls_hosts_path}");
+        0
+    } else {
+        for problem in problems {
+            eprintln!("error: {problem}");
+        }
+        1
+    }
 }
 
 /// Select the `addresses` list for the exported client config: explicit
@@ -1154,6 +1280,28 @@ mod tests {
     fn test_extract_rules_file_path_returns_none_without_rules_file() {
         assert!(
             extract_rules_file_path("listen_address = \"127.0.0.1:443\"", "vpn.toml").is_none()
+        );
+    }
+
+    #[test]
+    fn test_extract_credentials_file_path_resolves_relative_to_settings_file() {
+        let settings_dir = std::env::temp_dir().join("trusttunnel_settings_dir_credentials");
+        std::fs::create_dir_all(&settings_dir).unwrap();
+        let settings_path = settings_dir.join("vpn.toml");
+        let settings_contents = r#"credentials_file = "credentials.toml""#;
+
+        let path =
+            extract_credentials_file_path(settings_contents, settings_path.to_str().unwrap())
+                .unwrap();
+
+        assert_eq!(path, settings_dir.join("credentials.toml"));
+    }
+
+    #[test]
+    fn test_extract_credentials_file_path_returns_none_without_key() {
+        assert!(
+            extract_credentials_file_path("listen_address = \"127.0.0.1:443\"", "vpn.toml")
+                .is_none()
         );
     }
 

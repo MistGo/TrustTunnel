@@ -634,21 +634,54 @@ action = "deny"
 
 ## Runtime Configuration
 
-### Hot Reloading TLS Hosts and Subscription Settings
+### Hot Reloading Configuration
 
-Send `SIGHUP` to the endpoint process to reload TLS hosts settings and the
-optional `[subscription]` section without restart:
+Send `SIGHUP` to the endpoint process to reload the configuration without
+restarting and without dropping established tunnels:
 
 ```bash
 kill -HUP $(pidof trusttunnel_endpoint)
 ```
 
-This reloads the TLS hosts file and the `[subscription]` section of `vpn.toml`
-specified at startup. The `[subscription]` section cannot be added or removed
-by reload (toggle its `enabled` flag instead; a restart changes its presence).
-The new TLS hosts and subscription configuration are validated together and
-applied atomically; on failure the previous configuration is kept and an error
-is logged.
+The reload reads the files referenced by `vpn.toml` at the moment of the
+signal and applies, in this order:
+
+- the TLS hosts file (`hosts.toml`), including certificates and keys;
+- the `[subscription]` section of `vpn.toml`;
+- `credentials.toml` (clients and their per-client connection limits);
+- `rules.toml` (connection filtering rules).
+
+Each part is validated before it is applied, and each part is independent: a
+broken rules file keeps the previous rules while clients and hosts still
+reload. On failure the previous configuration is kept and an error is logged;
+the endpoint never falls back to "allow everything" because of a reload error.
+
+Notes:
+
+- The `[subscription]` section cannot be added or removed by reload (toggle its
+  `enabled` flag instead; a restart changes its presence).
+- The TLS hosts and subscription configuration are validated together and
+  applied atomically.
+- Clients and rules are swapped atomically with respect to new connections:
+  a connection takes one snapshot of the client list, the limits and the rules
+  when it is accepted. Tunnels that are already established are not
+  re-evaluated and keep working.
+- Per-client connection counters survive the reload for clients that are still
+  present; clients removed from `credentials.toml` disappear immediately.
+
+### Checking the configuration
+
+`--check-config` validates the settings, the TLS hosts (including certificate
+and key files), `credentials.toml` and `rules.toml` without starting the
+endpoint:
+
+```bash
+trusttunnel_endpoint --check-config vpn.toml hosts.toml
+```
+
+The exit code is `0` when the configuration is valid and `1` otherwise; every
+problem is printed to stderr. Unlike the startup path, `--check-config` reports
+a broken rules file as an error instead of silently falling back to allow-all.
 
 ### Systemd Service
 
@@ -660,7 +693,7 @@ sudo cp /opt/trusttunnel/trusttunnel.service.template /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now trusttunnel
 
-# Reload TLS settings
+# Reload hosts, subscription, credentials and rules
 sudo systemctl reload trusttunnel
 
 # View logs
