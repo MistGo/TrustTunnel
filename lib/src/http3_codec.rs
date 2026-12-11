@@ -14,6 +14,9 @@ use tokio::sync::mpsc;
 pub(crate) struct Http3Codec {
     socket: Arc<QuicSocket>,
     streams: HashMap<u64, Stream>,
+    /// Response headers whose delivery was blocked and that still have to be
+    /// sent together with the FIN. Retried when the stream becomes writable.
+    pending_closes: HashMap<u64, ResponseHeaders>,
     /// Receives messages from [`StreamSource.codec_tx`] and [`StreamSink.codec_tx`]
     stream_rx: mpsc::UnboundedReceiver<StreamMessage>,
     /// See [`StreamSource.codec_tx`] and [`StreamSink.codec_tx`]
@@ -24,8 +27,36 @@ pub(crate) struct Http3Codec {
 enum StreamMessage {
     WaitingWritable(/* stream ID */ u64),
     Fin(/* stream ID */ u64),
+    /// Response headers that could not be sent yet and must be delivered
+    /// together with the final FIN once the stream has capacity.
+    DeferredClose(/* stream ID */ u64, ResponseHeaders),
+    /// The write side must be retired without a response: `RESET_STREAM`.
+    Abort(/* stream ID */ u64),
     /// stream ID, shutdown direction (`None` means both directions)
     Shutdown(u64, Option<quiche::Shutdown>),
+}
+
+#[derive(Debug, PartialEq)]
+enum ClosePlan {
+    Finish,
+    Deferred,
+    Abort,
+}
+
+/// Decides how the write side of a stream may end.
+///
+/// A FIN is only legal after the response HEADERS reached the stream; ending
+/// it earlier makes the peer treat the stream as a connection error. A bare
+/// FIN is also not enough when the headers are still queued, so that case is
+/// deferred until both can be sent together.
+fn close_plan(headers_sent: bool, has_pending_response: bool) -> ClosePlan {
+    if has_pending_response {
+        ClosePlan::Deferred
+    } else if headers_sent {
+        ClosePlan::Finish
+    } else {
+        ClosePlan::Abort
+    }
 }
 
 struct Stream {
@@ -67,10 +98,12 @@ struct StreamSink {
     id: log_utils::IdChain<u64>,
     /// Unsent response headers stored when `send_response()` encounters
     /// `StreamBlocked`. Consumed on the first `wait_writable()` cycle.
-    /// The second boolean parameter represents EOF.
+    /// The second boolean parameter represents FIN.
     pending_response: Option<(ResponseHeaders, bool)>,
     request_method: http::Method,
     is_body_allowed: bool,
+    /// The response headers (and possibly the FIN) reached the stream.
+    headers_sent: bool,
     is_closed: bool,
 }
 
@@ -81,6 +114,7 @@ impl Http3Codec {
         Self {
             socket: Arc::new(socket),
             streams: HashMap::new(),
+            pending_closes: HashMap::new(),
             stream_rx: rx,
             codec_tx: Arc::new(tx),
             parent_id_chain,
@@ -94,6 +128,12 @@ impl Http3Codec {
                 Ok(())
             }
             StreamMessage::Fin(stream_id) => self.on_stream_fin(stream_id),
+            StreamMessage::DeferredClose(stream_id, headers) => {
+                self.on_deferred_close(stream_id, headers)
+            }
+            StreamMessage::Abort(stream_id) => {
+                self.on_stream_shutdown(stream_id, Some(quiche::Shutdown::Write))
+            }
             StreamMessage::Shutdown(stream_id, direction) => {
                 self.on_stream_shutdown(stream_id, direction)
             }
@@ -117,6 +157,7 @@ impl Http3Codec {
 
         if remove {
             self.streams.remove(&stream_id);
+            self.pending_closes.remove(&stream_id);
         }
 
         Ok(())
@@ -151,8 +192,51 @@ impl Http3Codec {
 
         if stream.read_shutdown && stream.write_shutdown {
             self.streams.remove(&stream_id);
+            self.pending_closes.remove(&stream_id);
         }
 
+        Ok(())
+    }
+
+    fn on_deferred_close(&mut self, stream_id: u64, headers: ResponseHeaders) -> io::Result<()> {
+        if !self.streams.contains_key(&stream_id) {
+            return Ok(());
+        }
+
+        match self.socket.send_response(stream_id, &headers, true) {
+            Ok(()) => self.finish_deferred_close(stream_id),
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                self.pending_closes.insert(stream_id, headers);
+                self.socket.notify_stream_waiting_writable(stream_id);
+                Ok(())
+            }
+            Err(e) => {
+                log_id!(
+                    debug,
+                    self.parent_id_chain,
+                    "Failed to send deferred response: id={}, error={}",
+                    stream_id,
+                    e
+                );
+                self.socket
+                    .shutdown_stream(stream_id, quiche::Shutdown::Write);
+                self.finish_deferred_close(stream_id)
+            }
+        }
+    }
+
+    fn finish_deferred_close(&mut self, stream_id: u64) -> io::Result<()> {
+        let remove = match self.streams.get_mut(&stream_id) {
+            None => return Ok(()),
+            Some(stream) => {
+                stream.write_shutdown = true;
+                stream.read_shutdown
+            }
+        };
+        if remove {
+            self.streams.remove(&stream_id);
+            self.pending_closes.remove(&stream_id);
+        }
         Ok(())
     }
 
@@ -227,6 +311,7 @@ impl Http3Codec {
                 pending_response: None,
                 request_method,
                 is_body_allowed: false,
+                headers_sent: false,
                 is_closed: false,
             },
         }))
@@ -249,8 +334,21 @@ impl Http3Codec {
         }
     }
 
-    fn notify_writable_streams(&self, streams: Vec<u64>) {
+    fn notify_writable_streams(&mut self, streams: Vec<u64>) {
         for stream_id in streams {
+            if let Some(headers) = self.pending_closes.remove(&stream_id) {
+                if let Err(e) = self.on_deferred_close(stream_id, headers) {
+                    log_id!(
+                        debug,
+                        self.parent_id_chain,
+                        "Failed to retry deferred response: stream id={} error={}",
+                        stream_id,
+                        e
+                    );
+                }
+                continue;
+            }
+
             let r = match self
                 .streams
                 .get(&stream_id)
@@ -354,6 +452,8 @@ impl StreamMessage {
         match self {
             StreamMessage::WaitingWritable(stream_id) => *stream_id,
             StreamMessage::Fin(stream_id) => *stream_id,
+            StreamMessage::DeferredClose(stream_id, _) => *stream_id,
+            StreamMessage::Abort(stream_id) => *stream_id,
             StreamMessage::Shutdown(stream_id, _) => *stream_id,
         }
     }
@@ -438,72 +538,52 @@ impl Drop for StreamSource {
     }
 }
 
-fn close_message(
-    is_body_allowed: bool,
-    has_pending_response: bool,
-    stream_id: u64,
-) -> StreamMessage {
-    if is_body_allowed && !has_pending_response {
-        StreamMessage::Fin(stream_id)
-    } else {
-        StreamMessage::Shutdown(stream_id, Some(quiche::Shutdown::Write))
-    }
-}
-
 impl StreamSink {
-    fn close_message(&self) -> StreamMessage {
-        close_message(
-            self.is_body_allowed,
-            self.pending_response.is_some(),
-            self.stream_id,
-        )
+    fn close_message(&self) -> Option<StreamMessage> {
+        match close_plan(self.headers_sent, self.pending_response.is_some()) {
+            ClosePlan::Finish => Some(StreamMessage::Fin(self.stream_id)),
+            ClosePlan::Deferred => self
+                .pending_response
+                .as_ref()
+                .map(|(headers, _)| StreamMessage::DeferredClose(self.stream_id, headers.clone())),
+            ClosePlan::Abort => Some(StreamMessage::Abort(self.stream_id)),
+        }
     }
 
     fn try_send_pending_response(&mut self) -> io::Result<()> {
-        if let Some((ref response, eof)) = self.pending_response {
-            match self.socket.send_response(self.stream_id, response, false) {
-                Ok(()) => {
-                    self.pending_response = None;
-                    if eof {
-                        self.is_closed = true;
+        let Some((response, fin)) = self.pending_response.take() else {
+            return Ok(());
+        };
 
-                        if self.is_body_allowed {
-                            self.codec_tx
-                                .send(StreamMessage::Shutdown(
-                                    self.stream_id,
-                                    Some(quiche::Shutdown::Read),
-                                ))
-                                .map_err(|e| {
-                                    io::Error::other(format!("Failed to send read shutdown: {}", e))
-                                })?;
-                            self.codec_tx
-                                .send(StreamMessage::Fin(self.stream_id))
-                                .map_err(|e| {
-                                    io::Error::other(format!("Failed to send FIN message: {}", e))
-                                })?;
-                        } else {
-                            self.codec_tx
-                                .send(StreamMessage::Shutdown(self.stream_id, None))
-                                .map_err(|e| {
-                                    io::Error::other(format!(
-                                        "Failed to send shutdown message: {}",
-                                        e
-                                    ))
-                                })?;
-                        }
-                    }
+        match self.socket.send_response(self.stream_id, &response, fin) {
+            Ok(()) => {
+                self.headers_sent = true;
+
+                if fin {
+                    self.is_closed = true;
+                    self.codec_tx
+                        .send(StreamMessage::Shutdown(
+                            self.stream_id,
+                            Some(quiche::Shutdown::Read),
+                        ))
+                        .map_err(|e| {
+                            io::Error::other(format!("Failed to send read shutdown: {}", e))
+                        })?;
                 }
-                Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                    log_id!(
-                        debug,
-                        self.id,
-                        "Response headers deferred due to StreamBlocked"
-                    );
-                }
-                Err(e) => return Err(e),
+
+                Ok(())
             }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                self.pending_response = Some((response, fin));
+                log_id!(
+                    debug,
+                    self.id,
+                    "Response headers deferred due to StreamBlocked"
+                );
+                Ok(())
+            }
+            Err(e) => Err(e),
         }
-        Ok(())
     }
 
     async fn wait_body_capacity(&mut self) -> io::Result<()> {
@@ -546,7 +626,10 @@ impl http_codec::PendingRespond for StreamSink {
         self.is_body_allowed =
             !http_codec::response_has_no_body(&self.request_method, Some(response.status.as_u16()));
 
-        self.pending_response = Some((response, eof));
+        // A response without a body ends on its HEADERS frame; for HEAD/204/304
+        // this is the only legal close, so the FIN is attached right there.
+        let fin = eof || !self.is_body_allowed;
+        self.pending_response = Some((response, fin));
         self.try_send_pending_response()?;
 
         Ok(self)
@@ -603,10 +686,16 @@ impl pipe::Sink for StreamSink {
     }
 
     fn eof(&mut self) -> io::Result<()> {
+        if self.is_closed {
+            return Ok(());
+        }
         self.is_closed = true;
-        self.codec_tx
-            .send(self.close_message())
-            .map_err(|_| io::Error::from(ErrorKind::UnexpectedEof))
+        if let Some(message) = self.close_message() {
+            self.codec_tx
+                .send(message)
+                .map_err(|_| io::Error::from(ErrorKind::UnexpectedEof))?;
+        }
+        Ok(())
     }
 
     async fn wait_writable(&mut self) -> io::Result<()> {
@@ -650,9 +739,10 @@ impl Drop for StreamSink {
             return;
         }
 
-        match self.codec_tx.send(self.close_message()) {
-            Ok(_) => (),
-            Err(e) => log_id!(debug, self.id, "Failed to notify of write shutdown: {}", e),
+        if let Some(message) = self.close_message() {
+            if let Err(e) = self.codec_tx.send(message) {
+                log_id!(debug, self.id, "Failed to notify of write shutdown: {}", e);
+            }
         }
     }
 }
@@ -662,22 +752,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn close_message_uses_fin_for_body_responses() {
-        assert!(matches!(
-            close_message(true, false, 4),
-            StreamMessage::Fin(4)
-        ));
+    fn close_plan_finishes_after_headers() {
+        assert_eq!(close_plan(true, false), ClosePlan::Finish);
     }
 
     #[test]
-    fn close_message_uses_shutdown_for_bodyless_or_pending_headers() {
-        assert!(matches!(
-            close_message(false, false, 4),
-            StreamMessage::Shutdown(4, Some(quiche::Shutdown::Write))
-        ));
-        assert!(matches!(
-            close_message(true, true, 4),
-            StreamMessage::Shutdown(4, Some(quiche::Shutdown::Write))
-        ));
+    fn close_plan_defers_pending_headers() {
+        assert_eq!(close_plan(false, true), ClosePlan::Deferred);
+        // Headers are pending, so the response was not sent yet even if the
+        // body flag was already cleared.
+        assert_eq!(close_plan(true, true), ClosePlan::Deferred);
+    }
+
+    #[test]
+    fn close_plan_aborts_before_headers() {
+        assert_eq!(close_plan(false, false), ClosePlan::Abort);
     }
 }

@@ -60,6 +60,9 @@ pub(crate) struct QuicSocket {
     /// TODO: remove after <https://github.com/cloudflare/quiche/pull/2804> is merged
     /// and the dependency is updated.
     pending_fin_streams: std::sync::Mutex<HashSet<u64>>,
+    /// Streams whose write side is finished or retired. A stream may enter
+    /// this set only once: after it, no body writes, FINs or resets are sent.
+    write_finished: std::sync::Mutex<HashSet<u64>>,
     id: log_utils::IdChain<u64>,
     tls_connection_meta: tls_demultiplexer::ConnectionMeta,
     /// TLS client_random extracted from QUIC handshake
@@ -565,6 +568,7 @@ impl QuicMultiplexer {
             h3_conn,
             waiting_writable_streams: Default::default(),
             pending_fin_streams: Default::default(),
+            write_finished: Default::default(),
             id: self.id.extended(log_utils::IdItem::new(
                 SOCKET_ID_FMT,
                 self.next_socket_id.fetch_add(1, Ordering::Relaxed),
@@ -785,6 +789,18 @@ impl QuicSocket {
         response: &ResponseHeaders,
         fin: bool,
     ) -> io::Result<()> {
+        if self.is_write_finished(stream_id) {
+            // A repeated FIN is harmless, anything else is a protocol error.
+            return if fin {
+                Ok(())
+            } else {
+                Err(io::Error::new(
+                    ErrorKind::BrokenPipe,
+                    format!("H3 stream {stream_id} write side is already closed"),
+                ))
+            };
+        }
+
         let response: Vec<_> = std::iter::once(h3::HeaderRef::new(
             b":status",
             response.status.as_str().as_bytes(),
@@ -814,6 +830,10 @@ impl QuicSocket {
                 };
                 io::Error::new(kind, e.to_string())
             })?;
+
+        if fin {
+            self.mark_write_finished(stream_id);
+        }
 
         self.flush_pending_data()
     }
@@ -852,6 +872,13 @@ impl QuicSocket {
     }
 
     pub fn write(&self, stream_id: u64, mut data: Bytes) -> io::Result<Bytes> {
+        if self.is_write_finished(stream_id) {
+            return Err(io::Error::new(
+                ErrorKind::BrokenPipe,
+                format!("H3 stream {stream_id} write side is already closed"),
+            ));
+        }
+
         match self.h3_conn.lock().unwrap().send_body(
             &mut self.quic_conn.lock().unwrap(),
             stream_id,
@@ -860,6 +887,19 @@ impl QuicSocket {
         ) {
             Ok(n) => data.advance(n),
             Err(h3::Error::Done | h3::Error::StreamBlocked) => (),
+            // The peer cancelled the stream, or its final size can no longer be
+            // changed. Sending a FIN after this would only repeat the error.
+            Err(h3::Error::TransportError(
+                quiche::Error::StreamStopped(_)
+                | quiche::Error::FinalSize
+                | quiche::Error::InvalidStreamState(_),
+            )) => {
+                self.mark_write_finished(stream_id);
+                return Err(io::Error::new(
+                    ErrorKind::BrokenPipe,
+                    format!("H3 stream {stream_id} write side was closed by the peer"),
+                ));
+            }
             Err(e) => return Err(io::Error::other(e.to_string())),
         }
 
@@ -885,33 +925,58 @@ impl QuicSocket {
             .insert(stream_id);
     }
 
+    fn is_write_finished(&self, stream_id: u64) -> bool {
+        self.write_finished.lock().unwrap().contains(&stream_id)
+    }
+
+    fn mark_write_finished(&self, stream_id: u64) {
+        self.pending_fin_streams.lock().unwrap().remove(&stream_id);
+        self.write_finished.lock().unwrap().insert(stream_id);
+    }
+
     pub fn shutdown_stream(&self, stream_id: u64, direction: quiche::Shutdown) {
         match direction {
-            quiche::Shutdown::Write => {
-                // `stream_shutdown(Write)` is dropping still unsent data
-                let _ = self
-                    .quic_conn
-                    .lock()
-                    .unwrap()
-                    .stream_send(stream_id, &[], true);
-            }
+            // `stream_shutdown(Write)` is dropping still unsent data
+            quiche::Shutdown::Write => self.abort_stream(stream_id),
             quiche::Shutdown::Read => {
                 let _ = self
                     .quic_conn
                     .lock()
                     .unwrap()
                     .stream_shutdown(stream_id, direction, 0);
+                let _ = self.flush_pending_data();
             }
         }
+    }
+
+    /// Retires the write side without a graceful FIN: queued data is discarded
+    /// and `RESET_STREAM` is sent. Used when the response was never started or
+    /// when an error ended the stream; a finished response must use
+    /// [`QuicSocket::finish_stream`] instead.
+    fn abort_stream(&self, stream_id: u64) {
+        if self.is_write_finished(stream_id) {
+            return;
+        }
+        self.mark_write_finished(stream_id);
+        let _ =
+            self.quic_conn
+                .lock()
+                .unwrap()
+                .stream_shutdown(stream_id, quiche::Shutdown::Write, 0);
         let _ = self.flush_pending_data();
     }
 
     /// Queues a graceful FIN for a stream that may have no send capacity yet.
     ///
-    /// An empty DATA frame is used instead of a zero-length FIN because quiche
-    /// can drop a pending zero-length FIN while retransmitting data.
-    /// See the `pending_fin_streams` comment for the removal condition.
+    /// The FIN is sent as an empty DATA frame through the HTTP/3 layer, so the
+    /// framing and the retransmission bookkeeping stay consistent. A raw QUIC
+    /// FIN was used here before, but it bypassed HTTP/3 and could end a stream
+    /// before its HEADERS were written, which the peer treats as a connection
+    /// error. See the `pending_fin_streams` comment for the removal condition.
     pub fn finish_stream(&self, stream_id: u64) {
+        if self.is_write_finished(stream_id) {
+            return;
+        }
         self.pending_fin_streams.lock().unwrap().insert(stream_id);
         let _ = self.flush_pending_data();
     }
@@ -994,37 +1059,58 @@ impl QuicSocket {
     }
 
     fn flush_pending_data(&self) -> io::Result<()> {
+        let mut finished = Vec::new();
+        let has_pending = !self.pending_fin_streams.lock().unwrap().is_empty();
+        if has_pending {
+            // Lock order matches the write path: HTTP/3, then QUIC.
+            let mut h3_conn = self.h3_conn.lock().unwrap();
+            let mut quic_conn = self.quic_conn.lock().unwrap();
+            let mut pending = self.pending_fin_streams.lock().unwrap();
+            pending.retain(|&stream_id| {
+                // An empty DATA frame carries the FIN through HTTP/3, so the
+                // framing and the frame bookkeeping remain consistent.
+                match h3_conn.send_body(&mut quic_conn, stream_id, &[], true) {
+                    Ok(_) => {
+                        finished.push(stream_id);
+                        false
+                    }
+                    Err(h3::Error::Done | h3::Error::StreamBlocked) => true,
+                    Err(h3::Error::TransportError(
+                        quiche::Error::StreamStopped(_)
+                        | quiche::Error::FinalSize
+                        | quiche::Error::InvalidStreamState(_),
+                    )) => {
+                        log_id!(
+                            debug,
+                            self.id,
+                            "Retiring pending FIN after stream close: id={}",
+                            stream_id
+                        );
+                        finished.push(stream_id);
+                        false
+                    }
+                    Err(e) => {
+                        log_id!(
+                            warn,
+                            self.id,
+                            "Dropping pending FIN: stream id={}, result={:?}",
+                            stream_id,
+                            e
+                        );
+                        finished.push(stream_id);
+                        false
+                    }
+                }
+            });
+        }
+
+        if !finished.is_empty() {
+            let mut write_finished = self.write_finished.lock().unwrap();
+            write_finished.extend(finished);
+        }
+
         let (result, conn_id) = {
             let mut quic_conn = self.quic_conn.lock().unwrap();
-            {
-                let mut pending = self.pending_fin_streams.lock().unwrap();
-                pending.retain(|&stream_id| {
-                    let capacity = match quic_conn.stream_capacity(stream_id) {
-                        Ok(capacity) => capacity,
-                        Err(_) => return false,
-                    };
-
-                    if capacity < 2 {
-                        return true;
-                    }
-
-                    // [0, 0] is an empty HTTP/3 DATA frame: type 0, length 0.
-                    match quic_conn.stream_send(stream_id, &[0, 0], true) {
-                        Ok(2) => false,
-                        Err(quiche::Error::Done) => true,
-                        other => {
-                            log_id!(
-                                warn,
-                                self.id,
-                                "Dropping pending FIN: stream id={}, result={:?}",
-                                stream_id,
-                                other
-                            );
-                            false
-                        }
-                    }
-                });
-            }
             let r = flush_pending_data(&mut quic_conn, &self.udp_socket, &self.id);
             (r, quic_conn.source_id().into_owned())
         };
