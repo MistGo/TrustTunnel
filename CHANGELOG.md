@@ -19,7 +19,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `rules.toml` is parsed strictly: an unknown `action`, an invalid `cidr` or an invalid hex `client_random_prefix`/`client_random_auth_key` is now reported instead of silently dropping the rule (a dropped deny rule used to turn into allow-all for the unmatched connections). At startup a broken file still falls back to allow-all with a warning; the reload and `--check-config` report it as an error and keep the previous rules.
 - The systemd service template now has `ExecReload=/bin/kill -HUP $MAINPID`, so `systemctl reload trusttunnel` reloads hosts, subscription, credentials and rules.
 - QUIC UDP socket buffers are now configurable (`socket_send_buffer_size`/`socket_recv_buffer_size`, default `0` = leave the OS default). Raising them avoids kernel `EAGAIN` drops on hosts with a tiny `net.core.wmem_default`; they are not required for the CUBIC throughput issue above. See [#165](https://github.com/TrustTunnel/TrustTunnel/issues/165).
-- Authentication failures are now logged at `warn` level, so they are visible at the default `info` log level. SNI rejections and rejected proxy credentials were previously logged at `debug` and produced no output in a default deployment, leaving the operator unable to see failing clients. Credentials and client addresses are not logged. See [#151](https://github.com/TrustTunnel/TrustTunnel/issues/151).
+- Authentication failures are now logged at `warn` level, so they are visible at the default `info` log level. SNI rejections and rejected proxy credentials were previously logged at `debug` and produced no output in a default deployment, leaving the operator unable to see failing clients. Credentials and client addresses are not logged. See [#151](https://github.com/TrustTunnel/TrustTunnel/issues/151). Repeated authentication failure warnings are throttled to one per five seconds and report how many similar failures were suppressed, so an active scanner cannot fill the journal.
+- `SIGHUP` reloads are now independent: a broken `hosts.toml` no longer prevents `credentials.toml` and `rules.toml` from reloading, and a temporarily unreadable `vpn.toml` falls back to the last loaded settings for locating and reloading credentials and rules.
 
 ### Deprecated
 
@@ -39,6 +40,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - [Fix] SOCKS5 forwarder (`forward_protocol.socks5`): a continuously busy UDP association no longer starves other associations of the same session.
 - [Fix] SOCKS5 forwarder (`forward_protocol.socks5`): a malformed UDP datagram from the relay is now dropped individually instead of closing the whole UDP association.
 - [Fix] UDP forwarder (`forward_protocol.direct`): a continuously busy UDP association no longer starves other associations.
+- [Fix] Per-client metrics keep the authenticated username of established tunnels after a `SIGHUP` credential reload instead of losing the label when the authenticator is replaced.
+- [Fix] The endpoint version now updates after a new commit or tag without cleaning the build directory: the build script re-runs when git refs change.
 
 ### Security
 

@@ -753,9 +753,11 @@ fn main() {
     let reload_tls_hosts_and_subscription_task = {
         let tls_hosts_settings_path = tls_hosts_settings_path.clone();
         let settings_path = settings_path.clone();
+        let initial_settings_contents = settings_contents.clone();
         async move {
             let mut sighup_listener = signal::unix::signal(signal::unix::SignalKind::hangup())
                 .expect("Couldn't start SIGHUP listener");
+            let mut last_settings_contents = Some(initial_settings_contents);
 
             loop {
                 sighup_listener.recv().await;
@@ -763,49 +765,54 @@ fn main() {
 
                 let tls_hosts_settings =
                     match read_tls_hosts_settings(Path::new(&tls_hosts_settings_path)) {
-                        Ok(s) => s,
+                        Ok(s) => Some(s),
                         Err(e) => {
                             error!(
                                 "Failed to reload TLS hosts settings: {}; keeping previous",
                                 e
                             );
-                            continue;
+                            None
                         }
                     };
 
-                info!("Reloading subscription settings");
-                let settings_contents = match std::fs::read_to_string(&settings_path) {
-                    Ok(contents) => contents,
-                    Err(e) => {
-                        error!(
-                            "Failed to read {}: {}; keeping previous subscription, credentials and rules",
-                            settings_path, e
-                        );
-                        continue;
-                    }
-                };
+                let settings_contents =
+                    read_settings_for_reload(&settings_path, &mut last_settings_contents);
 
-                let subscription = extract_subscription(&settings_contents).map_err(|e| {
-                    std::io::Error::other(format!("Couldn't parse the subscription section: {}", e))
-                });
-                match subscription {
-                    Ok(sub) => {
-                        if let Err(e) =
-                            core.reload_tls_hosts_and_subscription_settings(sub, tls_hosts_settings)
-                        {
-                            error!(
-                                "Failed to reload TLS hosts and subscription settings: {}; keeping previous",
-                                e
-                            );
-                        } else {
-                            info!("TLS hosts and subscription settings are successfully reloaded");
+                if let (Some(tls_hosts_settings), Some(settings_contents)) =
+                    (tls_hosts_settings, settings_contents.as_deref())
+                {
+                    info!("Reloading subscription settings");
+                    let subscription = extract_subscription(settings_contents).map_err(|e| {
+                        std::io::Error::other(format!(
+                            "Couldn't parse the subscription section: {}",
+                            e
+                        ))
+                    });
+                    match subscription {
+                        Ok(sub) => {
+                            if let Err(e) = core
+                                .reload_tls_hosts_and_subscription_settings(sub, tls_hosts_settings)
+                            {
+                                error!(
+                                    "Failed to reload TLS hosts and subscription settings: {}; keeping previous",
+                                    e
+                                );
+                            } else {
+                                info!(
+                                    "TLS hosts and subscription settings are successfully reloaded"
+                                );
+                            }
                         }
+                        Err(e) => error!(
+                            "Failed to reload subscription settings: {}; keeping previous",
+                            e
+                        ),
                     }
-                    Err(e) => error!(
-                        "Failed to reload subscription settings: {}; keeping previous",
-                        e
-                    ),
                 }
+
+                let Some(settings_contents) = settings_contents else {
+                    continue;
+                };
 
                 info!("Reloading credentials");
                 if let Some(path) =
@@ -924,6 +931,32 @@ fn append_allow_rule(rules_path: &Path, client_random_prefix: &str) -> std::io::
     }
 
     std::fs::write(rules_path, doc.to_string())
+}
+
+fn read_settings_for_reload(
+    settings_path: &str,
+    last_contents: &mut Option<String>,
+) -> Option<String> {
+    match std::fs::read_to_string(settings_path) {
+        Ok(contents) => {
+            *last_contents = Some(contents.clone());
+            Some(contents)
+        }
+        Err(e) => {
+            if last_contents.is_some() {
+                error!(
+                    "Failed to read {}: {}; using the last loaded settings to reload credentials and rules",
+                    settings_path, e
+                );
+            } else {
+                error!(
+                    "Failed to read {}: {}; keeping previous settings",
+                    settings_path, e
+                );
+            }
+            last_contents.clone()
+        }
+    }
 }
 
 fn extract_rules_file_path(settings_contents: &str, settings_path: &str) -> Option<PathBuf> {
@@ -1501,5 +1534,55 @@ mod tests {
     fn select_addresses_errors_when_subscription_has_no_address() {
         let sub = sub_settings(true, Some("vpn.example.com"), None);
         assert!(select_client_addresses(&[], Some(&sub), 443).is_err());
+    }
+
+    fn reload_test_path(name: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "trusttunnel_reload_test_{}_{}_{}.toml",
+            std::process::id(),
+            name,
+            id
+        ))
+    }
+
+    #[test]
+    fn read_settings_for_reload_updates_cached_contents() {
+        let path = reload_test_path("update");
+        let path_str = path.to_str().unwrap();
+        std::fs::write(&path, "rules_file = \"rules.toml\"").unwrap();
+        let mut cached = Some("old".to_string());
+
+        assert_eq!(
+            read_settings_for_reload(path_str, &mut cached).as_deref(),
+            Some("rules_file = \"rules.toml\"")
+        );
+        assert_eq!(cached.as_deref(), Some("rules_file = \"rules.toml\""));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn read_settings_for_reload_falls_back_to_cached_contents() {
+        let path = reload_test_path("missing");
+        let path_str = path.to_str().unwrap();
+        let mut cached = Some("rules_file = \"rules.toml\"".to_string());
+
+        assert_eq!(
+            read_settings_for_reload(path_str, &mut cached).as_deref(),
+            Some("rules_file = \"rules.toml\"")
+        );
+        assert_eq!(cached.as_deref(), Some("rules_file = \"rules.toml\""));
+    }
+
+    #[test]
+    fn read_settings_for_reload_without_cache_returns_none() {
+        let path = reload_test_path("missing_no_cache");
+        let path_str = path.to_str().unwrap();
+        let mut cached = None;
+
+        assert_eq!(read_settings_for_reload(path_str, &mut cached), None);
+        assert_eq!(cached, None);
     }
 }

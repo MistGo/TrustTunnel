@@ -92,6 +92,7 @@ pub(crate) struct Context {
     /// Spawned tasks report errors via Context::report_fatal_io_error().
     fatal_error: watch::Sender<Option<FatalIoError>>,
     pub metrics: Arc<Metrics>,
+    auth_failure_log: log_utils::LogThrottle,
     next_client_id: Arc<AtomicU64>,
     next_tunnel_id: Arc<AtomicU64>,
 }
@@ -99,6 +100,10 @@ pub(crate) struct Context {
 impl Context {
     pub(crate) fn report_fatal_io_error(&self, e: &io::Error) {
         let _ = self.fatal_error.send(Some(FatalIoError::from_io_error(e)));
+    }
+
+    pub(crate) fn allow_auth_failure_log(&self) -> Option<u64> {
+        self.auth_failure_log.allow_now()
     }
 }
 
@@ -156,6 +161,7 @@ impl Core {
                 fatal_error,
                 metrics: Metrics::new(per_client_metrics)
                     .map_err(|e| Error::Metrics(e.to_string()))?,
+                auth_failure_log: Default::default(),
                 next_client_id: Default::default(),
                 next_tunnel_id: Default::default(),
             }),
@@ -886,42 +892,59 @@ impl Core {
             username_for_counter,
         );
 
-        let (authentication_policy, sni_connection_guard) =
-            match authenticator.as_ref().zip(sni_auth_creds) {
-                None => (tunnel::AuthenticationPolicy::Default, None),
-                Some((authenticator, credentials)) => {
-                    let auth = authentication::Source::Sni(credentials.into());
-                    match authenticator.authenticate(&auth, &tunnel_id) {
-                        authentication::Status::Pass => {
-                            let guard = connection_limiter.as_ref().and_then(|limiter| {
-                                let creds = match &auth {
-                                    authentication::Source::Sni(s) => s.as_ref(),
-                                    authentication::Source::ProxyBasic(s) => s.as_ref(),
-                                };
-                                limiter.try_acquire(creds, protocol)
-                            });
-                            if connection_limiter.is_some() && guard.is_none() {
-                                log_id!(
-                                    debug,
-                                    tunnel_id,
-                                    "Connection limit exceeded for SNI-authenticated client"
-                                );
-                                return;
-                            }
-                            (tunnel::AuthenticationPolicy::Authenticated(auth), guard)
-                        }
-                        authentication::Status::Reject => {
+        let (authentication_policy, sni_connection_guard) = match authenticator
+            .as_ref()
+            .zip(sni_auth_creds)
+        {
+            None => (tunnel::AuthenticationPolicy::Default, None),
+            Some((authenticator, credentials)) => {
+                let auth = authentication::Source::Sni(credentials.into());
+                match authenticator.authenticate(&auth, &tunnel_id) {
+                    authentication::Status::Pass => {
+                        let guard = connection_limiter.as_ref().and_then(|limiter| {
+                            let creds = match &auth {
+                                authentication::Source::Sni(s) => s.as_ref(),
+                                authentication::Source::ProxyBasic(s) => s.as_ref(),
+                            };
+                            limiter.try_acquire(creds, protocol)
+                        });
+                        if connection_limiter.is_some() && guard.is_none() {
                             log_id!(
-                                warn,
+                                debug,
                                 tunnel_id,
-                                "SNI authentication failed for host {:?}",
-                                server_name
+                                "Connection limit exceeded for SNI-authenticated client"
                             );
                             return;
                         }
+                        (tunnel::AuthenticationPolicy::Authenticated(auth), guard)
+                    }
+                    authentication::Status::Reject => {
+                        match context.allow_auth_failure_log() {
+                                Some(0) => log_id!(
+                                    warn,
+                                    tunnel_id,
+                                    "SNI authentication failed for host {:?}",
+                                    server_name
+                                ),
+                                Some(suppressed) => log_id!(
+                                    warn,
+                                    tunnel_id,
+                                    "SNI authentication failed for host {:?} ({} similar failures suppressed)",
+                                    server_name,
+                                    suppressed
+                                ),
+                                None => log_id!(
+                                    debug,
+                                    tunnel_id,
+                                    "SNI authentication failed for host {:?} (rate limited)",
+                                    server_name
+                                ),
+                            }
+                        return;
                     }
                 }
-            };
+            }
+        };
 
         log_id!(debug, tunnel_id, "New tunnel for client");
         let mut tunnel = Tunnel::new(
@@ -1014,6 +1037,7 @@ impl Default for Context {
             shutdown: Shutdown::new(),
             fatal_error,
             metrics: Metrics::new(false).unwrap(),
+            auth_failure_log: Default::default(),
             next_client_id: Default::default(),
             next_tunnel_id: Default::default(),
         }

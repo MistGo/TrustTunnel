@@ -6,6 +6,10 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::ops::DerefMut;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// Minimum interval between repeated authentication failure warnings.
+const AUTH_FAILURE_LOG_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Logs records in the standard output stream
 pub struct StdoutLogger;
@@ -17,6 +21,52 @@ pub struct FileLogger {
 
 /// Forces flushing buffered records to a destination while dropping
 pub struct LogFlushGuard;
+
+struct LogThrottleState {
+    last_logged: Option<Instant>,
+    suppressed: u64,
+}
+
+/// Allows one log message per interval and reports how many messages were
+/// suppressed since the previous allowed one.
+pub(crate) struct LogThrottle {
+    interval: Duration,
+    state: Mutex<LogThrottleState>,
+}
+
+impl LogThrottle {
+    pub fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            state: Mutex::new(LogThrottleState {
+                last_logged: None,
+                suppressed: 0,
+            }),
+        }
+    }
+
+    pub fn allow_now(&self) -> Option<u64> {
+        self.allow(Instant::now())
+    }
+
+    fn allow(&self, now: Instant) -> Option<u64> {
+        let mut state = self.state.lock().unwrap();
+        if let Some(last_logged) = state.last_logged {
+            if now.duration_since(last_logged) < self.interval {
+                state.suppressed = state.suppressed.saturating_add(1);
+                return None;
+            }
+        }
+        state.last_logged = Some(now);
+        Some(std::mem::take(&mut state.suppressed))
+    }
+}
+
+impl Default for LogThrottle {
+    fn default() -> Self {
+        Self::new(AUTH_FAILURE_LOG_INTERVAL)
+    }
+}
 
 pub const fn make_stdout_logger() -> &'static impl Log {
     const LOGGER: StdoutLogger = StdoutLogger;
@@ -179,7 +229,9 @@ impl<T: Copy + serde::ser::Serialize> Display for IdChain<T> {
 
 #[cfg(test)]
 mod tests {
+    use super::LogThrottle;
     use crate::log_utils::{IdChain, IdItem};
+    use std::time::{Duration, Instant};
 
     #[test]
     fn test() {
@@ -188,5 +240,18 @@ mod tests {
 
         chain = chain.extended(IdItem::new("ok {}", 73));
         assert_eq!("hello 42/ok 73", format!("{}", chain));
+    }
+
+    #[test]
+    fn throttle_allows_first_message_and_reports_suppressed() {
+        let throttle = LogThrottle::new(Duration::from_secs(5));
+        let start = Instant::now();
+
+        assert_eq!(throttle.allow(start), Some(0));
+        assert_eq!(throttle.allow(start + Duration::from_secs(1)), None);
+        assert_eq!(throttle.allow(start + Duration::from_secs(4)), None);
+        assert_eq!(throttle.allow(start + Duration::from_secs(5)), Some(2));
+        assert_eq!(throttle.allow(start + Duration::from_secs(6)), None);
+        assert_eq!(throttle.allow(start + Duration::from_secs(10)), Some(1));
     }
 }

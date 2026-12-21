@@ -25,6 +25,24 @@ fn decode_username(creds: &str) -> Option<String> {
         .and_then(|s| s.split(':').next().map(|x| x.to_string()))
 }
 
+fn log_auth_failure(
+    context: &core::Context,
+    request_id: &log_utils::IdChain<u64>,
+    err: &ConnectionError,
+) {
+    match context.allow_auth_failure_log() {
+        Some(0) => log_id!(warn, request_id, "{}", err),
+        Some(suppressed) => log_id!(
+            warn,
+            request_id,
+            "{} ({} similar failures suppressed)",
+            err,
+            suppressed
+        ),
+        None => log_id!(debug, request_id, "{} (rate limited)", err),
+    }
+}
+
 #[derive(Clone)]
 pub(crate) enum AuthenticationPolicy<'this> {
     /// Perform the regular authentication procedure through the configured authenticator
@@ -39,6 +57,7 @@ pub(crate) struct Tunnel {
     downstream: Box<dyn Downstream>,
     forwarder: Arc<Mutex<Box<dyn Forwarder>>>,
     authentication_policy: AuthenticationPolicy<'static>,
+    authenticated_username: Option<String>,
     /// Holds the connection slot acquired for this tunnel.
     /// Set at construction time for SNI-authenticated connections,
     /// or lazily on the first authenticated request for proxy-basic connections.
@@ -80,11 +99,22 @@ impl Tunnel {
         connection_guard: Option<ConnectionGuard>,
         id: log_utils::IdChain<u64>,
     ) -> Self {
+        let authenticated_username = match &authentication_policy {
+            AuthenticationPolicy::Authenticated(source) => context
+                .live
+                .read()
+                .unwrap()
+                .authenticator
+                .as_ref()
+                .and_then(|authenticator| authenticator.username(source)),
+            AuthenticationPolicy::Default => None,
+        };
         Self {
             context,
             downstream,
             forwarder: Arc::new(Mutex::new(forwarder)),
             authentication_policy,
+            authenticated_username,
             connection_guard,
             id,
         }
@@ -111,14 +141,7 @@ impl Tunnel {
         request: &dyn downstream::PendingMultiplexedRequest,
     ) -> Option<String> {
         match &self.authentication_policy {
-            AuthenticationPolicy::Authenticated(source) => self
-                .context
-                .live
-                .read()
-                .unwrap()
-                .authenticator
-                .as_ref()?
-                .username(source),
+            AuthenticationPolicy::Authenticated(_) => self.authenticated_username.clone(),
             AuthenticationPolicy::Default => match request.auth_info() {
                 Ok(Some(source)) => match &source {
                     authentication::Source::ProxyBasic(s) => decode_username(s.as_ref()),
@@ -260,7 +283,7 @@ impl Tunnel {
                                 let err = ConnectionError::Authentication(
                                     "Authentication failed".to_string(),
                                 );
-                                log_id!(warn, request_id, "{}", err);
+                                log_auth_failure(&context, &request_id, &err);
                                 request.fail_request(err);
                                 return;
                             }
@@ -275,7 +298,7 @@ impl Tunnel {
                         let err = ConnectionError::Authentication(
                             "Got request without authentication info on non-authenticated connection".to_string()
                         );
-                        log_id!(warn, request_id, "{}", err);
+                        log_auth_failure(&context, &request_id, &err);
                         request.fail_request(err);
                         return;
                     }
@@ -590,5 +613,65 @@ impl Tunnel {
                 ConnectionError::Io(e),
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::authentication::registry_based::{Client, RegistryBasedAuthenticator};
+    use crate::direct_forwarder::DirectForwarder;
+    use crate::tls_demultiplexer::Protocol;
+    use async_trait::async_trait;
+
+    struct DummyDownstream;
+
+    #[async_trait]
+    impl Downstream for DummyDownstream {
+        async fn listen(
+            &mut self,
+        ) -> io::Result<Option<Box<dyn downstream::PendingMultiplexedRequest>>> {
+            Ok(None)
+        }
+
+        async fn graceful_shutdown(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn protocol(&self) -> Protocol {
+            Protocol::Http2
+        }
+
+        fn tls_domain(&self) -> &str {
+            "localhost"
+        }
+    }
+
+    #[test]
+    fn authenticated_username_is_cached_across_credential_reload() {
+        let context = Arc::new(core::Context::default());
+        let client = Client {
+            username: "alice".to_string(),
+            password: "secret".to_string(),
+            max_http2_conns: None,
+            max_http3_conns: None,
+        };
+        context.live.write().unwrap().authenticator = Some(Arc::new(
+            RegistryBasedAuthenticator::new(std::slice::from_ref(&client)),
+        ));
+
+        let credentials = BASE64_ENGINE.encode("alice:secret");
+        let tunnel = Tunnel::new(
+            context.clone(),
+            Box::new(DummyDownstream),
+            Box::new(DirectForwarder::new(context.clone())),
+            AuthenticationPolicy::Authenticated(authentication::Source::Sni(credentials.into())),
+            None,
+            log_utils::IdChain::empty(),
+        );
+        assert_eq!(tunnel.authenticated_username.as_deref(), Some("alice"));
+
+        context.live.write().unwrap().authenticator = None;
+        assert_eq!(tunnel.authenticated_username.as_deref(), Some("alice"));
     }
 }

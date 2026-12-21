@@ -40,6 +40,9 @@ fn main() {
     // Re-run when the override or the resolved git state changes.
     println!("cargo:rerun-if-env-changed=TRUSTTUNNEL_VERSION");
     println!("cargo:rerun-if-changed=../.git/HEAD");
+    println!("cargo:rerun-if-changed=../.git/refs/heads");
+    println!("cargo:rerun-if-changed=../.git/refs/tags");
+    println!("cargo:rerun-if-changed=../.git/packed-refs");
 
     let version = resolve_version();
     println!("cargo:rustc-env=TRUSTTUNNEL_VERSION={version}");
