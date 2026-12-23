@@ -1769,24 +1769,42 @@ pub fn parse_clients_file(content: &str) -> Result<Vec<Client>, String> {
         .iter()
         .enumerate()
         .map(|(idx, x)| {
-            let username = demangle_toml_string(x["username"].to_string());
-            let password = demangle_toml_string(x["password"].to_string());
+            let number = idx + 1;
+            let username = x
+                .get("username")
+                .and_then(Item::as_str)
+                .ok_or_else(|| format!("Client #{number}: username must be a string"))?
+                .to_string();
+            let password = x
+                .get("password")
+                .and_then(Item::as_str)
+                .ok_or_else(|| format!("Client #{number}: password must be a string"))?
+                .to_string();
 
             if username.is_empty() {
-                return Err(format!("Client #{}: username cannot be empty", idx + 1));
+                return Err(format!("Client #{number}: username cannot be empty"));
+            }
+            if username.contains(':') {
+                return Err(format!("Client #{number}: username cannot contain ':'"));
             }
             if password.is_empty() {
-                return Err(format!("Client #{}: password cannot be empty", idx + 1));
+                return Err(format!("Client #{number}: password cannot be empty"));
             }
 
-            let max_http2_conns = x
-                .get("max_http2_conns")
-                .and_then(Item::as_integer)
-                .and_then(|v| u32::try_from(v).ok());
-            let max_http3_conns = x
-                .get("max_http3_conns")
-                .and_then(Item::as_integer)
-                .and_then(|v| u32::try_from(v).ok());
+            let parse_limit = |key: &str| -> Result<Option<u32>, String> {
+                let Some(item) = x.get(key) else {
+                    return Ok(None);
+                };
+                let value = item
+                    .as_integer()
+                    .ok_or_else(|| format!("Client #{number}: {key} must be an integer"))?;
+                let value = u32::try_from(value).map_err(|_| {
+                    format!("Client #{number}: {key} must be between 0 and {}", u32::MAX)
+                })?;
+                Ok(Some(value))
+            };
+            let max_http2_conns = parse_limit("max_http2_conns")?;
+            let max_http3_conns = parse_limit("max_http3_conns")?;
 
             Ok(Client {
                 username,
@@ -1878,15 +1896,28 @@ fn parse_rules_content(content: &str) -> Result<rules::RulesEngine, String> {
     for (idx, table) in rules_array.iter().enumerate() {
         let number = idx + 1;
 
-        let cidr = table.get("cidr").and_then(Item::as_str).map(str::to_string);
-        let client_random_prefix = table
-            .get("client_random_prefix")
-            .and_then(Item::as_str)
-            .map(str::to_string);
-        let client_random_auth_key = table
-            .get("client_random_auth_key")
-            .and_then(Item::as_str)
-            .map(str::to_string);
+        for (key, _) in table.iter() {
+            if !matches!(
+                key,
+                "cidr" | "client_random_prefix" | "client_random_auth_key" | "action"
+            ) {
+                return Err(format!("Rule #{number}: unknown key {key:?}"));
+            }
+        }
+
+        let optional_string = |key: &str| -> Result<Option<String>, String> {
+            let Some(item) = table.get(key) else {
+                return Ok(None);
+            };
+            let value = item
+                .as_str()
+                .ok_or_else(|| format!("Rule #{number}: {key} must be a string"))?;
+            Ok(Some(value.to_string()))
+        };
+
+        let cidr = optional_string("cidr")?;
+        let client_random_prefix = optional_string("client_random_prefix")?;
+        let client_random_auth_key = optional_string("client_random_auth_key")?;
 
         let action = match table.get("action").and_then(Item::as_str) {
             Some("allow") => rules::RuleAction::Allow,
@@ -1935,16 +1966,22 @@ fn validate_hex_prefix(value: &str) -> Result<(), String> {
     if !rules::is_valid_hex(prefix) {
         return Err(format!("invalid client_random_prefix {value:?}"));
     }
+    if prefix.len() > 64 {
+        return Err(format!(
+            "client_random_prefix {value:?} is longer than 32 bytes"
+        ));
+    }
     if let Some(mask) = mask {
         if !rules::is_valid_hex(mask) {
             return Err(format!("invalid client_random_prefix mask {value:?}"));
         }
+        if mask.len() != prefix.len() {
+            return Err(format!(
+                "client_random_prefix mask length does not match prefix {value:?}"
+            ));
+        }
     }
     Ok(())
-}
-
-fn demangle_toml_string(x: String) -> String {
-    x.replace('"', "").trim().to_string()
 }
 
 #[cfg(test)]
@@ -2212,6 +2249,36 @@ password = "hunter2"
             panic!("expected an error");
         };
         assert!(error.contains("username cannot be empty"), "{error}");
+    }
+
+    #[test]
+    fn parse_clients_file_preserves_escapes_and_rejects_bad_limits() {
+        let clients =
+            parse_clients_file("[[client]]\nusername = \"alice\"\npassword = \"a\\\"b\\\\c\"\n")
+                .unwrap();
+        assert_eq!(clients[0].password, "a\"b\\c");
+
+        assert!(parse_clients_file("[[client]]\nusername = \"a:b\"\npassword = \"x\"\n").is_err());
+        assert!(parse_clients_file(
+            "[[client]]\nusername = \"alice\"\npassword = \"x\"\nmax_http2_conns = -1\n"
+        )
+        .is_err());
+        assert!(parse_clients_file("[[client]]\nusername = \"alice\"\npassword = 123\n").is_err());
+    }
+
+    #[test]
+    fn parse_rules_file_rejects_unknown_keys_and_bad_types() {
+        let unknown =
+            parse_rules_file("[[rule]]\ncidrr = \"10.0.0.0/8\"\naction = \"allow\"\n").unwrap_err();
+        assert!(unknown.contains("unknown key"), "{unknown}");
+
+        let bad_type = parse_rules_file("[[rule]]\ncidr = 123\naction = \"allow\"\n").unwrap_err();
+        assert!(bad_type.contains("cidr must be a string"), "{bad_type}");
+
+        let bad_mask =
+            parse_rules_file("[[rule]]\nclient_random_prefix = \"aabb/ff\"\naction = \"allow\"\n")
+                .unwrap_err();
+        assert!(bad_mask.contains("mask length"), "{bad_mask}");
     }
 
     #[test]

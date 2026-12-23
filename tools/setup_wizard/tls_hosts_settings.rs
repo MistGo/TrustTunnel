@@ -1,12 +1,13 @@
 use crate::acme::{
     issue_certificate, validate_domain, validate_email, AcmeConfig, ChallengeMethod, IssuedCert,
 };
-use crate::user_interaction::{ask_for_agreement, ask_for_input, checked_overwrite, select_index};
+use crate::user_interaction::{
+    ask_for_agreement, ask_for_input, checked_overwrite, select_index, write_secret_file,
+};
 use crate::Mode;
 use chrono::{Datelike, Duration, Local};
 use rcgen::DnType;
 use std::fs;
-use std::io::Write;
 use std::path::Path;
 use trusttunnel::settings::{TlsHostInfo, TlsHostsSettings};
 use trusttunnel::utils;
@@ -279,21 +280,23 @@ fn generate_cert() -> Option<Cert> {
 
     fs::create_dir_all(Path::new(&cert_path).parent().unwrap())
         .expect("Couldn't create certificate directory path");
-    fs::write(&cert_path, cert.pem()).expect("Couldn't write the certificate into a file");
-    println!("The generated certificate is stored in file: {}", cert_path);
-
-    fs::create_dir_all(Path::new(&key_path).parent().unwrap())
-        .expect("Couldn't create private key directory path");
     if key_path != cert_path {
-        fs::write(key_path.clone(), key_pair.serialize_pem())
+        fs::write(&cert_path, cert.pem()).expect("Couldn't write the certificate into a file");
+        println!("The generated certificate is stored in file: {}", cert_path);
+
+        fs::create_dir_all(Path::new(&key_path).parent().unwrap())
+            .expect("Couldn't create private key directory path");
+        write_secret_file(&key_path, &key_pair.serialize_pem())
             .expect("Couldn't write the private key into a file");
     } else {
-        fs::OpenOptions::new()
-            .append(true)
-            .open(key_path.clone())
-            .expect("Couldn't open a file for writing the private key")
-            .write_all(key_pair.serialize_pem().as_bytes())
-            .expect("Couldn't write the private key into a file");
+        let mut combined = cert.pem().to_string();
+        combined.push_str(&key_pair.serialize_pem());
+        write_secret_file(&cert_path, &combined)
+            .expect("Couldn't write the certificate and private key into a file");
+        println!(
+            "The generated certificate and private key are stored in file: {}",
+            cert_path
+        );
     }
     println!("The generated private key is stored in file: {}", key_path);
 
@@ -324,18 +327,8 @@ fn save_issued_cert(issued: IssuedCert, interactive: bool) -> Option<Cert> {
     fs::write(&cert_path, &issued.cert_pem).expect("Couldn't write the certificate to file");
     println!("Certificate saved to: {}", cert_path);
 
-    fs::write(&key_path, &issued.key_pem).expect("Couldn't write the private key to file");
+    write_secret_file(&key_path, &issued.key_pem).expect("Couldn't write the private key to file");
     println!("Private key saved to: {}", key_path);
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(metadata) = fs::metadata(&key_path) {
-            let mut perms = metadata.permissions();
-            perms.set_mode(0o600);
-            fs::set_permissions(&key_path, perms).ok();
-        }
-    }
 
     let expiration_date = parse_cert_expiration(&issued.cert_pem).unwrap_or_else(|| {
         Local::now()

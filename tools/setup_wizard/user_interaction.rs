@@ -10,6 +10,26 @@ use std::str::FromStr;
 
 pub static THEME: Lazy<ColorfulTheme> = Lazy::new(ColorfulTheme::default);
 
+/// Write a file containing secrets (credentials or a private key) with
+/// owner-only permissions on Unix, creating it with mode 0600 before any
+/// secret bytes are written.
+pub fn write_secret_file(path: &str, content: &str) -> std::io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(content.as_bytes())
+}
+
 /// Restore the terminal state after an interrupt.
 fn restore_terminal() {
     let _ = crossterm::terminal::disable_raw_mode();

@@ -902,7 +902,11 @@ fn domain_matches_tls_hosts(domain: &str, tls_hosts_settings: &settings::TlsHost
 }
 
 fn append_allow_rule(rules_path: &Path, client_random_prefix: &str) -> std::io::Result<()> {
-    let content = std::fs::read_to_string(rules_path).unwrap_or_default();
+    let content = match std::fs::read_to_string(rules_path) {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
     let mut doc: Document = content
         .parse()
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -929,7 +933,21 @@ fn append_allow_rule(rules_path: &Path, client_random_prefix: &str) -> std::io::
         rules.push(table);
     }
 
-    std::fs::write(rules_path, doc.to_string())
+    let new_content = doc.to_string();
+    let file_name = rules_path
+        .file_name()
+        .and_then(|x| x.to_str())
+        .unwrap_or("rules.toml");
+    let tmp_path = rules_path.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
+    std::fs::write(&tmp_path, new_content)?;
+    if let Ok(metadata) = std::fs::metadata(rules_path) {
+        let _ = std::fs::set_permissions(&tmp_path, metadata.permissions());
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, rules_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(())
 }
 
 fn read_settings_for_reload(

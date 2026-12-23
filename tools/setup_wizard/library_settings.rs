@@ -73,8 +73,11 @@ fn build_credentials() -> (String, Vec<Client>) {
     let users = build_user_list();
 
     if checked_overwrite(&path, "Overwrite the existing credentials file?") {
-        fs::write(&path, compose_credentials_content(users.iter().cloned()))
-            .expect("Couldn't write the credentials into a file");
+        crate::user_interaction::write_secret_file(
+            &path,
+            &compose_credentials_content(users.iter().cloned()),
+        )
+        .expect("Couldn't write the credentials into a file");
         println!("The user credentials are written to the file: {}", path);
     }
 
