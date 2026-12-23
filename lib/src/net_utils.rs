@@ -463,7 +463,13 @@ pub(crate) fn skip_ipv6_header(mut packet: Bytes) -> Option<(libc::c_int, Bytes)
                 }
                 next_protocol = packet.get_u8() as libc::c_int;
                 let header_ext_length = packet.get_u8() as usize;
-                packet.advance(header_ext_length);
+                // The length field counts 8-octet units beyond the first 8 octets.
+                // Two octets (Next Header + Hdr Ext Len) were already consumed.
+                let remaining_length = (header_ext_length + 1) * 8 - 2;
+                if packet.len() < remaining_length {
+                    return None;
+                }
+                packet.advance(remaining_length);
             }
             libc::IPPROTO_FRAGMENT => {
                 const IPV6_FRAGMENT_EXT_LENGTH: usize = 8;
@@ -485,14 +491,15 @@ pub(crate) fn skip_ipv6_header(mut packet: Bytes) -> Option<(libc::c_int, Bytes)
 /// in accordance with https://datatracker.ietf.org/doc/html/rfc1071
 pub(crate) fn rfc1071_checksum(bytes: &[u8]) -> u16 {
     let mut sum = 0_u32;
-    let is_even = bytes.len().is_multiple_of(2);
-    for i in (0..bytes.len()).step_by(2) {
-        sum += (bytes[i] as u32) << 8;
-        if is_even || i + 1 < bytes.len() - 1 {
-            sum += bytes[i + 1] as u32;
-        }
+    for chunk in bytes.chunks(2) {
+        let high = (chunk[0] as u32) << 8;
+        let low = chunk.get(1).copied().unwrap_or(0) as u32;
+        sum += high | low;
     }
-    !((sum >> 16) + sum) as u16
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
 }
 
 /// Returns [`true`] if the address appears to be globally routable.
@@ -696,11 +703,50 @@ pub(crate) fn scrub_sni(mut sni: String) -> String {
 #[cfg(test)]
 mod tests {
     use crate::net_utils::{
-        is_global_ip, libc_to_socket_addr, scrub_request, scrub_sni, socket_addr_to_libc,
-        varint_len, SCRUBBED_PLACEHOLDER,
+        is_global_ip, libc_to_socket_addr, rfc1071_checksum, scrub_request, scrub_sni,
+        skip_ipv6_header, socket_addr_to_libc, varint_len, SCRUBBED_PLACEHOLDER,
     };
+    use bytes::{BufMut, BytesMut};
     use http::uri;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn checksum_folds_carries() {
+        assert_eq!(
+            rfc1071_checksum(&[0xff, 0xff, 0xff, 0xff, 0x00, 0x01]),
+            0xfffe
+        );
+        assert_eq!(
+            rfc1071_checksum(&[0x00, 0x01, 0xf2, 0x03, 0xf4, 0xf5, 0xf6, 0xf7]),
+            0x220d
+        );
+    }
+
+    #[test]
+    fn skips_ipv6_hop_by_hop_header() {
+        let mut packet = BytesMut::new();
+        // IPv6 header: version, payload length 10 (8 ext + 2 payload), next header = HOPOPTS.
+        packet.put_slice(&[0x60, 0, 0, 0, 0, 10, 0, 64]);
+        packet.put_slice(&[0_u8; 32]); // source + destination
+                                       // Hop-by-Hop header: next header = UDP, Hdr Ext Len = 0 (8 bytes total).
+        packet.put_slice(&[17, 0, 0, 0, 0, 0, 0, 0]);
+        packet.put_slice(&[0xaa, 0xbb]);
+
+        let (next_protocol, payload) = skip_ipv6_header(packet.freeze()).unwrap();
+        assert_eq!(next_protocol, libc::IPPROTO_UDP);
+        assert_eq!(&payload[..], &[0xaa, 0xbb]);
+    }
+
+    #[test]
+    fn rejects_truncated_ipv6_extension_header() {
+        let mut packet = BytesMut::new();
+        packet.put_slice(&[0x60, 0, 0, 0, 0, 8, 0, 64]);
+        packet.put_slice(&[0_u8; 32]);
+        // Hdr Ext Len = 1 means 16 bytes, but only 8 are present.
+        packet.put_slice(&[17, 1, 0, 0, 0, 0, 0, 0]);
+
+        assert!(skip_ipv6_header(packet.freeze()).is_none());
+    }
 
     #[test]
     fn varint_length_boundaries() {

@@ -15,10 +15,27 @@ use std::sync::Arc;
 static ORIGINAL_PROTOCOL_HEADER: http::HeaderName =
     http::HeaderName::from_static("x-original-protocol");
 const H3_BUFFERED_BODY_LIMIT: usize = 2 * 1024 * 1024;
+const MAX_CHUNK_SIZE_LINE: usize = 1024;
+const MAX_TRAILER_SECTION_SIZE: usize = 64 * 1024;
 
 #[derive(Default)]
 struct SessionManager {
     active_streams_num: AtomicUsize,
+}
+
+struct ActiveStreamGuard(Arc<SessionManager>);
+
+impl ActiveStreamGuard {
+    fn new(manager: Arc<SessionManager>) -> Self {
+        manager.active_streams_num.fetch_add(1, Ordering::AcqRel);
+        Self(manager)
+    }
+}
+
+impl Drop for ActiveStreamGuard {
+    fn drop(&mut self) {
+        self.0.active_streams_num.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 pub(crate) async fn listen(
@@ -65,11 +82,10 @@ async fn listen_inner(
                     let sni = sni.clone();
                     let log_id = log_id.clone();
                     async move {
-                        manager.active_streams_num.fetch_add(1, Ordering::AcqRel);
+                        let _active_stream_guard = ActiveStreamGuard::new(manager);
                         if let Err(e) = handle_stream(context, x, protocol, sni, &log_id).await {
                             log_id!(debug, log_id, "Request failed: {}", e);
                         }
-                        manager.active_streams_num.fetch_sub(1, Ordering::AcqRel);
                     }
                 });
             }
@@ -239,10 +255,11 @@ pub(crate) async fn handle_stream(
         let total = content_length.unwrap();
         let mut body = BytesMut::with_capacity(total);
         let chunk_len = chunk.len();
-        body.put(chunk);
+        let to_take = std::cmp::min(chunk_len, total);
+        body.put(chunk.slice(..to_take));
         server_source.consume(chunk_len)?;
 
-        let mut remaining = total.saturating_sub(chunk_len);
+        let mut remaining = total.saturating_sub(to_take);
         while remaining > 0 {
             match server_source.read().await? {
                 pipe::Data::Chunk(chunk) => {
@@ -315,6 +332,12 @@ pub(crate) async fn handle_stream(
                 if let Some(pos) = buffer.windows(2).position(|w| w == b"\r\n").map(|p| p + 2) {
                     break pos;
                 }
+                if buffer.len() > MAX_CHUNK_SIZE_LINE {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        "chunk size line is too long",
+                    ));
+                }
                 let eof = need_more(&mut buffer, &mut server_source, log_id).await?;
                 if eof {
                     return Err(ErrorKind::UnexpectedEof.into());
@@ -330,18 +353,29 @@ pub(crate) async fn handle_stream(
                 .map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
             if chunk_size == 0 {
                 // If there are no trailers, the stream ends with a single CRLF.
-                if buffer.len() >= 2 && &buffer[..2] == b"\r\n" {
+                if buffer.starts_with(b"\r\n") {
                     buffer.advance(2);
                 } else {
                     // Consume trailers until CRLFCRLF or upstream EOF.
                     loop {
-                        if buffer.windows(4).any(|w| w == b"\r\n\r\n") {
+                        if buffer.starts_with(b"\r\n")
+                            || buffer.windows(4).any(|w| w == b"\r\n\r\n")
+                        {
                             break;
+                        }
+                        if buffer.len() > MAX_TRAILER_SECTION_SIZE {
+                            return Err(io::Error::new(
+                                ErrorKind::InvalidData,
+                                "chunked trailer section is too large",
+                            ));
                         }
                         let eof = need_more(&mut buffer, &mut server_source, log_id).await?;
                         if eof {
                             break;
                         }
+                    }
+                    if buffer.starts_with(b"\r\n") {
+                        buffer.advance(2);
                     }
                 }
                 if buffer_for_length && client_sink.is_none() {
@@ -361,41 +395,67 @@ pub(crate) async fn handle_stream(
                 return Ok(());
             }
 
-            // Ensure we have the full chunk plus its trailing CRLF.
-            while buffer.len() < chunk_size + 2 {
+            // Stream the chunk payload without buffering the whole chunk, so a
+            // huge or hostile chunk size cannot allocate unbounded memory.
+            let mut remaining_chunk = chunk_size;
+            while remaining_chunk > 0 {
+                if buffer.is_empty() {
+                    let eof = need_more(&mut buffer, &mut server_source, log_id).await?;
+                    if eof {
+                        return Err(ErrorKind::UnexpectedEof.into());
+                    }
+                    continue;
+                }
+                let to_take = std::cmp::min(remaining_chunk, buffer.len());
+                let data = buffer.split_to(to_take).freeze();
+                remaining_chunk -= to_take;
+
+                if buffer_for_length && client_sink.is_none() {
+                    buffered_body.put(data);
+                    if buffered_body.len() > H3_BUFFERED_BODY_LIMIT {
+                        // Fall back to streaming without a known length.
+                        ensure_client_sink(&mut response_opt, &mut respond_opt, &mut client_sink)?;
+                        if let Some(sink) = client_sink.as_mut() {
+                            sink.write_all(buffered_body.split().freeze()).await?;
+                        }
+                    }
+                    continue;
+                }
+
+                ensure_client_sink(&mut response_opt, &mut respond_opt, &mut client_sink)?;
+                if let Some(sink) = client_sink.as_mut() {
+                    sink.write_all(data).await?;
+                }
+            }
+
+            // Ensure the chunk is followed by its trailing CRLF.
+            while buffer.len() < 2 {
                 let eof = need_more(&mut buffer, &mut server_source, log_id).await?;
                 if eof {
                     return Err(ErrorKind::UnexpectedEof.into());
                 }
             }
-
-            let data = buffer.split_to(chunk_size).freeze();
-            let _ = buffer.split_to(2);
-
-            if buffer_for_length && client_sink.is_none() {
-                buffered_body.put(data.clone());
-                if buffered_body.len() > H3_BUFFERED_BODY_LIMIT {
-                    // Fall back to streaming without a known length.
-                    ensure_client_sink(&mut response_opt, &mut respond_opt, &mut client_sink)?;
-                    if let Some(sink) = client_sink.as_mut() {
-                        sink.write_all(buffered_body.split().freeze()).await?;
-                    }
-                }
-                continue;
-            }
-
-            ensure_client_sink(&mut response_opt, &mut respond_opt, &mut client_sink)?;
-            if let Some(sink) = client_sink.as_mut() {
-                sink.write_all(data).await?;
+            if buffer.starts_with(b"\r\n") {
+                buffer.advance(2);
+            } else {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "invalid chunk terminator",
+                ));
             }
         }
     }
 
+    let initial_to_send = content_length.map_or(chunk_len, |x| std::cmp::min(chunk_len, x));
     let mut client_sink = respond.send_response(response, false)?.into_pipe_sink();
-    client_sink.write_all(chunk).await?;
+    if initial_to_send > 0 {
+        client_sink
+            .write_all(chunk.slice(..initial_to_send))
+            .await?;
+    }
     server_source.consume(chunk_len)?;
 
-    if let Some(mut remaining) = content_length.and_then(|x| x.checked_sub(chunk_len)) {
+    if let Some(mut remaining) = content_length.and_then(|x| x.checked_sub(initial_to_send)) {
         log_id!(
             debug,
             log_id,
@@ -410,7 +470,12 @@ pub(crate) async fn handle_stream(
                     client_sink.write_all(chunk.slice(..to_send)).await?;
                     remaining -= to_send;
                 }
-                pipe::Data::Eof => break,
+                pipe::Data::Eof => {
+                    return Err(io::Error::new(
+                        ErrorKind::UnexpectedEof,
+                        "upstream closed before sending the declared Content-Length",
+                    ));
+                }
             }
         }
         if let Err(e) = client_sink.eof() {

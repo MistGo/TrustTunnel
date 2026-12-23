@@ -39,6 +39,8 @@ pub enum ValidationError {
     NoCredentialsOnPublicAddress,
     /// Invalid auth failure status code
     InvalidAuthFailureStatusCode(u16),
+    /// Invalid ICMP settings
+    Icmp(String),
 }
 
 impl Debug for ValidationError {
@@ -63,6 +65,7 @@ impl Debug for ValidationError {
                 "Invalid auth_failure_status_code: {}. Supported values: 407, 405, 404, 403",
                 code
             ),
+            Self::Icmp(x) => write!(f, "Invalid ICMP settings: {}", x),
         }
     }
 }
@@ -611,6 +614,33 @@ impl Settings {
             && self.listen_protocols.quic.is_none()
         {
             return Err(ValidationError::ListenProtocols("Not set".into()));
+        }
+
+        if let Some(http2) = self.listen_protocols.http2.as_ref() {
+            // RFC 9113: SETTINGS_MAX_FRAME_SIZE must be in [2^14, 2^24-1];
+            // h2 panics in Http2Codec::new() on an out-of-range value.
+            if !(16_384..=16_777_215).contains(&http2.max_frame_size) {
+                return Err(ValidationError::ListenProtocols(format!(
+                    "http2.max_frame_size must be between 16384 and 16777215, got {}",
+                    http2.max_frame_size
+                )));
+            }
+        }
+
+        if let Some(quic) = self.listen_protocols.quic.as_ref() {
+            if quic.message_queue_capacity == 0 {
+                return Err(ValidationError::ListenProtocols(
+                    "quic.message_queue_capacity must be greater than 0".into(),
+                ));
+            }
+        }
+
+        if let Some(icmp) = self.icmp.as_ref() {
+            if icmp.recv_message_queue_capacity == 0 {
+                return Err(ValidationError::Icmp(
+                    "recv_message_queue_capacity must be greater than 0".into(),
+                ));
+            }
         }
 
         // Do not start the endpoint without credentials on a public address
@@ -1563,7 +1593,7 @@ impl IcmpSettingsBuilder {
     fn new() -> Self {
         Self {
             settings: IcmpSettings {
-                interface_name: Default::default(),
+                interface_name: IcmpSettings::default_interface_name(),
                 request_timeout: IcmpSettings::default_request_timeout(),
                 recv_message_queue_capacity: IcmpSettings::default_message_queue_capacity(),
             },

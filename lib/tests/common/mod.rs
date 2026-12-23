@@ -568,6 +568,11 @@ impl Http3Session {
                     // Continue polling for response headers
                     continue;
                 }
+                h3::Event::GoAway => {
+                    // Server is closing the session; responses to processed
+                    // requests may still arrive on their streams.
+                    continue;
+                }
                 x => unreachable!("{:?}", x),
             }
         }
@@ -753,7 +758,9 @@ impl Http3Session {
         let ret = loop {
             match self.h3_conn.poll(&mut self.quic_conn) {
                 Ok((stream_id, event)) => {
-                    assert_eq!(stream_id, self.stream_id.unwrap());
+                    if !matches!(event, h3::Event::GoAway | h3::Event::PriorityUpdate) {
+                        assert_eq!(stream_id, self.stream_id.unwrap());
+                    }
                     break event;
                 }
                 Err(h3::Error::Done) => (),

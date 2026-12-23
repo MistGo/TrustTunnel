@@ -561,13 +561,15 @@ impl StreamSink {
 
                 if fin {
                     self.is_closed = true;
+                    // Both sides are done: the response ended in the HEADERS frame,
+                    // so the QUIC write side is already finished. Closing the stream
+                    // as a whole also removes it from `Http3Codec.streams`; waiting
+                    // for a separate `Fin` message would leak the entry because
+                    // `StreamSink` is already marked closed and never sends one.
                     self.codec_tx
-                        .send(StreamMessage::Shutdown(
-                            self.stream_id,
-                            Some(quiche::Shutdown::Read),
-                        ))
+                        .send(StreamMessage::Shutdown(self.stream_id, None))
                         .map_err(|e| {
-                            io::Error::other(format!("Failed to send read shutdown: {}", e))
+                            io::Error::other(format!("Failed to send stream shutdown: {}", e))
                         })?;
                 }
 
@@ -586,19 +588,29 @@ impl StreamSink {
         }
     }
 
+    async fn wait_writable_event(&mut self) -> io::Result<()> {
+        self.codec_tx
+            .send(StreamMessage::WaitingWritable(self.stream_id))
+            .map_err(|_| io::Error::from(ErrorKind::UnexpectedEof))?;
+        match self.writable_event_rx.recv().await {
+            None => Err(io::Error::from(ErrorKind::UnexpectedEof)),
+            Some(_) => Ok(()),
+        }
+    }
+
     async fn wait_body_capacity(&mut self) -> io::Result<()> {
         loop {
+            if self.pending_response.is_some() {
+                self.try_send_pending_response()?;
+                if self.pending_response.is_some() {
+                    self.wait_writable_event().await?;
+                    continue;
+                }
+            }
+
             match self.socket.stream_capacity(self.stream_id) {
                 Ok(n) if n > self.data_frame_overhead => return Ok(()),
-                Ok(_) => {
-                    self.codec_tx
-                        .send(StreamMessage::WaitingWritable(self.stream_id))
-                        .map_err(|_| io::Error::from(ErrorKind::UnexpectedEof))?;
-                    match self.writable_event_rx.recv().await {
-                        None => return Err(io::Error::from(ErrorKind::UnexpectedEof)),
-                        Some(_) => continue,
-                    }
-                }
+                Ok(_) => self.wait_writable_event().await?,
                 Err(e) => return Err(io::Error::other(e.to_string())),
             }
         }
@@ -660,12 +672,15 @@ impl pipe::Sink for StreamSink {
         }
 
         if self.pending_response.is_some() {
-            log_id!(
-                error,
-                self.id,
-                "Body write deferred: response headers not yet sent"
-            );
-            return Ok(data);
+            self.try_send_pending_response()?;
+            if self.pending_response.is_some() {
+                log_id!(
+                    debug,
+                    self.id,
+                    "Body write deferred: response headers not yet sent"
+                );
+                return Ok(data);
+            }
         }
 
         let orig_len = data.len();
@@ -718,6 +733,14 @@ impl pipe::Sink for StreamSink {
 
 impl http_codec::DroppingSink for StreamSink {
     fn write(&mut self, data: Bytes) -> io::Result<datagram_pipe::SendStatus> {
+        if self.pending_response.is_some() {
+            self.try_send_pending_response()?;
+            if self.pending_response.is_some() {
+                // Never send DATA before the response HEADERS were accepted.
+                return Ok(datagram_pipe::SendStatus::Dropped);
+            }
+        }
+
         match self.socket.stream_capacity(self.stream_id) {
             Ok(n) if n >= net_utils::http3_data_frame_overhead(data.len()) + data.len() => (),
             Ok(_) => return Ok(datagram_pipe::SendStatus::Dropped),

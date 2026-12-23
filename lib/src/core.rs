@@ -377,6 +377,12 @@ impl Core {
                 }
                 Err(e) => {
                     log_id!(debug, client_id, "TCP connection failed: {}", e);
+                    if Self::is_too_many_open_files_error(&e) {
+                        self.context.report_fatal_io_error(&e);
+                        return Err(e);
+                    }
+                    // Avoid a busy accept loop on persistent errors.
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                     continue;
                 }
             };
@@ -919,27 +925,28 @@ impl Core {
                         (tunnel::AuthenticationPolicy::Authenticated(auth), guard)
                     }
                     authentication::Status::Reject => {
+                        let host = net_utils::scrub_sni(server_name.clone());
                         match context.allow_auth_failure_log() {
-                                Some(0) => log_id!(
-                                    warn,
-                                    tunnel_id,
-                                    "SNI authentication failed for host {:?}",
-                                    server_name
-                                ),
-                                Some(suppressed) => log_id!(
-                                    warn,
-                                    tunnel_id,
-                                    "SNI authentication failed for host {:?} ({} similar failures suppressed)",
-                                    server_name,
-                                    suppressed
-                                ),
-                                None => log_id!(
-                                    debug,
-                                    tunnel_id,
-                                    "SNI authentication failed for host {:?} (rate limited)",
-                                    server_name
-                                ),
-                            }
+                            Some(0) => log_id!(
+                                warn,
+                                tunnel_id,
+                                "SNI authentication failed for host {:?}",
+                                host
+                            ),
+                            Some(suppressed) => log_id!(
+                                warn,
+                                tunnel_id,
+                                "SNI authentication failed for host {:?} ({} similar failures suppressed)",
+                                host,
+                                suppressed
+                            ),
+                            None => log_id!(
+                                debug,
+                                tunnel_id,
+                                "SNI authentication failed for host {:?} (rate limited)",
+                                host
+                            ),
+                        }
                         return;
                     }
                 }

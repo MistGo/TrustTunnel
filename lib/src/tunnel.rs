@@ -14,7 +14,30 @@ use base64::Engine;
 use std::fmt::{Display, Formatter};
 use std::io;
 use std::io::ErrorKind;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+
+struct ActiveRequestGuard {
+    active_requests: Arc<AtomicUsize>,
+    active_changed: Arc<tokio::sync::Notify>,
+}
+
+impl ActiveRequestGuard {
+    fn new(active_requests: Arc<AtomicUsize>, active_changed: Arc<tokio::sync::Notify>) -> Self {
+        active_requests.fetch_add(1, Ordering::Relaxed);
+        Self {
+            active_requests,
+            active_changed,
+        }
+    }
+}
+
+impl Drop for ActiveRequestGuard {
+    fn drop(&mut self) {
+        self.active_requests.fetch_sub(1, Ordering::Relaxed);
+        self.active_changed.notify_one();
+    }
+}
 
 /// Extract the username from base64-encoded `username:password` credentials.
 fn decode_username(creds: &str) -> Option<String> {
@@ -153,35 +176,48 @@ impl Tunnel {
     }
 
     async fn listen_inner(&mut self) -> io::Result<()> {
+        let active_requests = Arc::new(AtomicUsize::new(0));
+        let active_changed = Arc::new(tokio::sync::Notify::new());
         loop {
             log_id!(trace, self.id, "Tunnel waiting for request");
-            let request = match tokio::time::timeout(
-                self.context.settings.client_listener_timeout,
-                self.downstream.listen(),
-            )
-            .await
-            {
-                Ok(Ok(None)) => {
-                    log_id!(debug, self.id, "Tunnel closed gracefully");
-                    return Ok(());
-                }
-                Ok(Ok(Some(r))) => {
-                    log_id!(trace, self.id, "Tunnel received request");
-                    r
-                }
-                Ok(Err(e)) if e.kind() == ErrorKind::UnexpectedEof => {
-                    log_id!(debug, self.id, "Tunnel closed gracefully");
-                    return Ok(());
-                }
-                Ok(Err(e)) => {
-                    log_id!(trace, self.id, "Tunnel listen error: {}", e);
-                    return Err(e);
-                }
-                Err(_) => {
-                    log_id!(trace, self.id, "Tunnel listen timeout");
-                    return Err(io::Error::from(ErrorKind::TimedOut));
+            let listener_timeout = self.context.settings.client_listener_timeout;
+            let request = {
+                let listen = self.downstream.listen();
+                tokio::pin!(listen);
+                loop {
+                    tokio::select! {
+                        r = &mut listen => break match r {
+                            Ok(None) => {
+                                log_id!(debug, self.id, "Tunnel closed gracefully");
+                                return Ok(());
+                            }
+                            Ok(Some(r)) => {
+                                log_id!(trace, self.id, "Tunnel received request");
+                                r
+                            }
+                            Err(e) if e.kind() == ErrorKind::UnexpectedEof => {
+                                log_id!(debug, self.id, "Tunnel closed gracefully");
+                                return Ok(());
+                            }
+                            Err(e) => {
+                                log_id!(trace, self.id, "Tunnel listen error: {}", e);
+                                return Err(e);
+                            }
+                        },
+                        // Re-arm the idle timeout only when no requests are in flight.
+                        _ = active_changed.notified(),
+                            if active_requests.load(Ordering::Relaxed) > 0 => continue,
+                        _ = tokio::time::sleep(listener_timeout),
+                            if active_requests.load(Ordering::Relaxed) == 0 => {
+                                log_id!(trace, self.id, "Tunnel listen timeout");
+                                return Err(io::Error::from(ErrorKind::TimedOut));
+                            }
+                    }
                 }
             };
+
+            let active_guard =
+                ActiveRequestGuard::new(active_requests.clone(), active_changed.clone());
 
             let context = self.context.clone();
             let forwarder = self.forwarder.clone();
@@ -255,6 +291,8 @@ impl Tunnel {
             }
 
             tokio::spawn(async move {
+                let _active_guard = active_guard;
+
                 fn report_fatal_if_too_many_open_files(
                     context: &Arc<core::Context>,
                     e: &ConnectionError,

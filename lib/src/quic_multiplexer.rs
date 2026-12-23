@@ -26,6 +26,11 @@ const SOCKET_ID_FMT: &str = "QSOCK={}";
 
 const QUIC_CONNECTION_CLOSE_CODE: u64 = 0x42;
 
+/// quiche serves non-incremental streams of the same urgency strictly by stream ID, so the oldest
+/// download takes the whole congestion window and newer tunnels wait until it ends. Incremental
+/// streams take turns.
+const RESPONSE_PRIORITY: h3::Priority = h3::Priority::new(3, true);
+
 type QuicConnection = quiche::Connection;
 
 pub(crate) struct QuicMultiplexer {
@@ -54,6 +59,8 @@ pub(crate) struct QuicSocket {
     quic_conn: Arc<std::sync::Mutex<QuicConnection>>,
     h3_conn: Arc<std::sync::Mutex<h3::Connection>>,
     waiting_writable_streams: std::sync::Mutex<HashSet<u64>>,
+    /// Which waiting stream is woken first: the first one usually takes all the free capacity.
+    writable_turn: AtomicU64,
     /// Streams whose graceful FIN is waiting for send capacity.
     ///
     /// Works around <https://github.com/cloudflare/quiche/issues/2800>.
@@ -63,6 +70,8 @@ pub(crate) struct QuicSocket {
     /// Streams whose write side is finished or retired. A stream may enter
     /// this set only once: after it, no body writes, FINs or resets are sent.
     write_finished: std::sync::Mutex<HashSet<u64>>,
+    /// Highest request stream ID seen on this connection, used for GOAWAY.
+    highest_request_stream_id: AtomicU64,
     id: log_utils::IdChain<u64>,
     tls_connection_meta: tls_demultiplexer::ConnectionMeta,
     /// TLS client_random extracted from QUIC handshake
@@ -567,8 +576,10 @@ impl QuicMultiplexer {
             quic_conn,
             h3_conn,
             waiting_writable_streams: Default::default(),
+            writable_turn: Default::default(),
             pending_fin_streams: Default::default(),
             write_finished: Default::default(),
+            highest_request_stream_id: Default::default(),
             id: self.id.extended(log_utils::IdItem::new(
                 SOCKET_ID_FMT,
                 self.next_socket_id.fetch_add(1, Ordering::Relaxed),
@@ -816,10 +827,11 @@ impl QuicSocket {
         self.h3_conn
             .lock()
             .unwrap()
-            .send_response(
+            .send_response_with_priority(
                 &mut self.quic_conn.lock().unwrap(),
                 stream_id,
                 response.as_slice(),
+                &RESPONSE_PRIORITY,
                 fin,
             )
             .map_err(|e| {
@@ -983,11 +995,14 @@ impl QuicSocket {
 
     pub fn graceful_shutdown(&self) -> io::Result<()> {
         {
-            let mut quic_conn = self.quic_conn.lock().unwrap();
+            // Lock order must match the rest of the socket: HTTP/3, then QUIC.
             let mut h3_conn = self.h3_conn.lock().unwrap();
-            for stream_id in quic_conn.writable() {
-                let _ = h3_conn.send_body(&mut quic_conn, stream_id, &[], true);
-            }
+            let mut quic_conn = self.quic_conn.lock().unwrap();
+            // Tell the client no new requests will be processed instead of
+            // blindly writing DATA+FIN to every writable stream: a stream whose
+            // response HEADERS are still queued must not receive DATA first.
+            let goaway_id = self.highest_request_stream_id.load(Ordering::Relaxed);
+            let _ = h3_conn.send_goaway(&mut quic_conn, goaway_id);
         }
         let _ = self.flush_pending_data();
 
@@ -1008,7 +1023,7 @@ impl QuicSocket {
                             let mut quic_conn = self.quic_conn.lock().unwrap();
                             let mut waiting_streams = self.waiting_writable_streams.lock().unwrap();
                             // Avoid emitting Writable events for streams with negligible capacity.
-                            let writable_streams: Vec<_> = waiting_streams
+                            let mut writable_streams: Vec<_> = waiting_streams
                                 .iter()
                                 .filter(|id| {
                                     quic_conn.stream_capacity(**id).map_or(true, |x| {
@@ -1018,6 +1033,10 @@ impl QuicSocket {
                                 .copied()
                                 .collect();
                             waiting_streams.retain(|id| !writable_streams.contains(id));
+                            if !writable_streams.is_empty() {
+                                let turn = self.writable_turn.fetch_add(1, Ordering::Relaxed);
+                                order_writable_streams(&mut writable_streams, turn);
+                            }
                             writable_streams
                         };
 
@@ -1137,6 +1156,8 @@ impl QuicSocket {
 
         match self.poll_h3_connection() {
             Ok((stream_id, h3::Event::Headers { list, .. })) => {
+                self.highest_request_stream_id
+                    .fetch_max(stream_id, Ordering::Relaxed);
                 match self.on_request(stream_id, list) {
                     Ok(x) => Ok(Some(x)),
                     Err(e) => {
@@ -1387,6 +1408,17 @@ fn make_quic_config_with_domain_contexts(
     Ok(cfg)
 }
 
+/// Sorts the streams woken together and rotates them so that repeated wakeups start with a
+/// different stream.
+fn order_writable_streams(streams: &mut [u64], turn: u64) {
+    if streams.is_empty() {
+        return;
+    }
+    streams.sort_unstable();
+    let first = (turn % streams.len() as u64) as usize;
+    streams.rotate_left(first);
+}
+
 fn socket_addr_to_vec(addr: &SocketAddr) -> Vec<u8> {
     match addr.ip() {
         std::net::IpAddr::V4(a) => a
@@ -1426,4 +1458,30 @@ fn validate_token<'a>(
         .strip_prefix(prefix)
         .and_then(|token| token.strip_prefix(socket_addr_to_vec(peer).as_slice()))
         .map(quiche::ConnectionId::from_ref)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::order_writable_streams;
+
+    #[test]
+    fn writable_streams_take_turns() {
+        let mut streams = [10, 2, 6];
+
+        order_writable_streams(&mut streams, 0);
+        assert_eq!(streams, [2, 6, 10]);
+
+        order_writable_streams(&mut streams, 1);
+        assert_eq!(streams, [6, 10, 2]);
+
+        order_writable_streams(&mut streams, 2);
+        assert_eq!(streams, [10, 2, 6]);
+
+        order_writable_streams(&mut streams, 3);
+        assert_eq!(streams, [2, 6, 10]);
+
+        let mut empty: [u64; 0] = [];
+        order_writable_streams(&mut empty, 1);
+        assert!(empty.is_empty());
+    }
 }

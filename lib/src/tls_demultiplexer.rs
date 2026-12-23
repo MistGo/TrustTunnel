@@ -91,9 +91,16 @@ impl Debug for ConnectionMeta {
                    sni: \"{}\", \
                    protocol: {:?}, \
                    channel: {:?}, \
-                   sni_auth_creds: {:?} \
+                   sni_auth_creds: {} \
                }}",
-            sni_ref, self.protocol, self.channel, self.sni_auth_creds,
+            sni_ref,
+            self.protocol,
+            self.channel,
+            if self.sni_auth_creds.is_some() {
+                "__stripped__"
+            } else {
+                "None"
+            },
         )
     }
 }
