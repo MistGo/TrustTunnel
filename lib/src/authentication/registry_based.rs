@@ -6,7 +6,7 @@ use serde::Deserialize;
 use std::collections::HashMap;
 
 /// A client descriptor
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 pub struct Client {
     /// The client username
     pub username: String,

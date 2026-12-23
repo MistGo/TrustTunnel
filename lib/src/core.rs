@@ -76,6 +76,9 @@ pub(crate) struct LiveState {
     pub authenticator: Option<Arc<dyn authentication::Authenticator>>,
     pub connection_limiter: Option<Arc<ConnectionLimiter>>,
     pub rules_engine: Option<rules::RulesEngine>,
+    /// Current client list, kept in sync with `authenticator` on reload so
+    /// subscription and metrics handlers do not use the startup snapshot.
+    pub clients: Vec<Client>,
 }
 
 pub(crate) struct Context {
@@ -146,6 +149,7 @@ impl Core {
                     authenticator,
                     connection_limiter,
                     rules_engine: settings.rules_engine.clone(),
+                    clients: settings.clients.clone(),
                 })),
                 subscription: Arc::new(std::sync::RwLock::new(subscription)),
                 tls_demux: Arc::new(RwLock::new(
@@ -188,6 +192,7 @@ impl Core {
         );
         live.authenticator = authenticator;
         live.connection_limiter = limiter;
+        live.clients = clients;
     }
 
     /// Replaces connection filtering rules. Established tunnels are not
@@ -1035,6 +1040,7 @@ impl Default for Context {
                 authenticator: None,
                 connection_limiter: None,
                 rules_engine: None,
+                clients: settings.clients.clone(),
             })),
             subscription: Arc::new(std::sync::RwLock::new(None)),
             tls_demux: Arc::new(RwLock::new(

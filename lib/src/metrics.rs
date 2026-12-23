@@ -507,12 +507,10 @@ async fn handle_clients_collect(
         return respond.send_bad_response(http::status::StatusCode::NOT_FOUND, vec![]);
     }
 
-    let configured_usernames: Vec<String> = context
-        .settings
-        .clients
-        .iter()
-        .map(|c| c.username.clone())
-        .collect();
+    let configured_usernames: Vec<String> = {
+        let live = context.live.read().unwrap();
+        live.clients.iter().map(|c| c.username.clone()).collect()
+    };
     let content_vec = match serde_json::to_vec(&metrics.clients_summary(&configured_usernames)) {
         Ok(v) => v,
         Err(_) => {

@@ -192,9 +192,8 @@ fn authenticate(context: &core::Context, headers: &http::HeaderMap) -> Option<(S
     let decoded = BASE64_ENGINE.decode(encoded).ok()?;
     let creds = String::from_utf8(decoded).ok()?;
     let (user, pass) = creds.split_once(':')?;
-    context
-        .settings
-        .clients
+    let live = context.live.read().unwrap();
+    live.clients
         .iter()
         .find(|c| c.username == user && c.password == pass)
         .map(|c| (c.username.clone(), c.password.clone()))
