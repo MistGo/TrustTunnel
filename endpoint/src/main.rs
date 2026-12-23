@@ -305,8 +305,10 @@ fn main() {
     let settings_path = args.get_one::<String>(SETTINGS_PARAM_NAME).unwrap();
     let settings_contents =
         std::fs::read_to_string(settings_path).expect("Couldn't read the settings file");
-    let settings: Settings =
-        toml::from_str(&settings_contents).expect("Couldn't parse the settings file");
+    let settings: Settings = toml::from_str(&settings_contents).unwrap_or_else(|e| {
+        eprintln!("Error: couldn't parse the settings file {settings_path}: {e}");
+        std::process::exit(1);
+    });
 
     if settings.get_clients().is_empty() && settings.get_listen_address().ip().is_loopback() {
         warn!(
@@ -620,6 +622,15 @@ fn main() {
                 eprintln!("Error: unknown tls_profile '{}': {}", profile, e);
                 std::process::exit(1);
             }
+        }
+
+        if !settings
+            .get_clients()
+            .iter()
+            .any(|c| c.username == *username)
+        {
+            eprintln!("Error: no client named '{}' in credentials", username);
+            std::process::exit(1);
         }
 
         let client_config = client_config::build(
@@ -1004,10 +1015,6 @@ fn extract_settings_file_path(
 }
 
 /// Validate the configuration without starting the endpoint.
-///
-/// Settings deserialization is strict about credentials but deliberately
-/// lenient about a broken rules file, so rules and credentials are re-read
-/// strictly here.
 fn run_check_config(settings_path: &str, tls_hosts_path: &str) -> i32 {
     let contents = match std::fs::read_to_string(settings_path) {
         Ok(contents) => contents,
@@ -1070,10 +1077,10 @@ fn select_client_addresses(
     listen_port: u16,
 ) -> std::io::Result<Vec<String>> {
     if !explicit.is_empty() {
-        return Ok(explicit
+        return explicit
             .iter()
             .map(|a| parse_endpoint_address(a, listen_port))
-            .collect());
+            .collect();
     }
     let address = subscription
         .filter(|sub| sub.enabled)
@@ -1084,7 +1091,7 @@ fn select_client_addresses(
                  (requires enabled = true and hostname and address set in vpn.toml)",
             )
         })?;
-    Ok(vec![parse_endpoint_address(address, listen_port)])
+    Ok(vec![parse_endpoint_address(address, listen_port)?])
 }
 
 /// Parse an endpoint address string into a normalized `host:port` format.
@@ -1094,28 +1101,55 @@ fn select_client_addresses(
 /// - `IP` without port (e.g. `1.2.3.4`, `::1`) — `default_port` is appended
 /// - `domain:port` (e.g. `vpn.example.com:443`)
 /// - `domain` without port (e.g. `vpn.example.com`) — `default_port` is appended
-fn parse_endpoint_address(input: &str, default_port: u16) -> String {
+fn parse_endpoint_address(input: &str, default_port: u16) -> std::io::Result<String> {
     if let Ok(addr) = SocketAddr::from_str(input) {
-        return addr.to_string();
+        return Ok(addr.to_string());
     }
     if let Ok(addr) = SocketAddr::from_str(&format!("{input}:{default_port}")) {
-        return addr.to_string();
+        return Ok(addr.to_string());
     }
     if let Ok(ip) = input.parse::<std::net::IpAddr>() {
-        return SocketAddr::new(ip, default_port).to_string();
+        return Ok(SocketAddr::new(ip, default_port).to_string());
     }
-    if let Some((domain, port_str)) = input.rsplit_once(':') {
-        let port: u16 = port_str.parse().unwrap_or_else(|_| {
-            panic!(
-                "Failed to parse port in address '{}'. \
-                 Expected `ip`, `ip:port`, `domain`, or `domain:port` format.",
-                input
-            );
-        });
+    if input.starts_with('[') || input.contains(']') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid IPv6 address: {input:?}"),
+        ));
+    }
+    let result = if let Some((domain, port_str)) = input.rsplit_once(':') {
+        if domain.is_empty() || domain.contains(char::is_whitespace) || domain.contains(['[', ']'])
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("invalid address: {input:?}"),
+            ));
+        }
+        let port: u16 = port_str.parse().map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "failed to parse port in address {input:?}; expected ip, ip:port, domain or domain:port"
+                ),
+            )
+        })?;
+        if port == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("port must not be 0 in address {input:?}"),
+            ));
+        }
         format!("{domain}:{port}")
     } else {
+        if input.is_empty() || input.contains(char::is_whitespace) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("invalid address: {input:?}"),
+            ));
+        }
         format!("{input}:{default_port}")
-    }
+    };
+    Ok(result)
 }
 
 /// Reads and parses the TLS hosts settings file.
@@ -1237,28 +1271,37 @@ mod tests {
 
     #[test]
     fn test_parse_ipv4_with_port() {
-        assert_eq!(parse_endpoint_address("1.2.3.4:443", 8443), "1.2.3.4:443");
+        assert_eq!(
+            parse_endpoint_address("1.2.3.4:443", 8443).unwrap(),
+            "1.2.3.4:443"
+        );
     }
 
     #[test]
     fn test_parse_ipv4_without_port() {
-        assert_eq!(parse_endpoint_address("1.2.3.4", 443), "1.2.3.4:443");
+        assert_eq!(
+            parse_endpoint_address("1.2.3.4", 443).unwrap(),
+            "1.2.3.4:443"
+        );
     }
 
     #[test]
     fn test_parse_ipv6_with_port() {
-        assert_eq!(parse_endpoint_address("[::1]:443", 8443), "[::1]:443");
+        assert_eq!(
+            parse_endpoint_address("[::1]:443", 8443).unwrap(),
+            "[::1]:443"
+        );
     }
 
     #[test]
     fn test_parse_ipv6_without_port() {
-        assert_eq!(parse_endpoint_address("::1", 443), "[::1]:443");
+        assert_eq!(parse_endpoint_address("::1", 443).unwrap(), "[::1]:443");
     }
 
     #[test]
     fn test_parse_domain_with_port() {
         assert_eq!(
-            parse_endpoint_address("vpn.example.com:8443", 443),
+            parse_endpoint_address("vpn.example.com:8443", 443).unwrap(),
             "vpn.example.com:8443"
         );
     }
@@ -1266,7 +1309,7 @@ mod tests {
     #[test]
     fn test_parse_domain_without_port() {
         assert_eq!(
-            parse_endpoint_address("vpn.example.com", 443),
+            parse_endpoint_address("vpn.example.com", 443).unwrap(),
             "vpn.example.com:443"
         );
     }
@@ -1274,21 +1317,22 @@ mod tests {
     #[test]
     fn test_parse_domain_default_port_applied() {
         assert_eq!(
-            parse_endpoint_address("my-vpn.example.org", 8443),
+            parse_endpoint_address("my-vpn.example.org", 8443).unwrap(),
             "my-vpn.example.org:8443"
         );
     }
 
     #[test]
-    #[should_panic(expected = "Failed to parse port")]
-    fn test_parse_domain_invalid_port() {
-        parse_endpoint_address("vpn.example.com:notaport", 443);
+    fn test_parse_domain_invalid_port_returns_error() {
+        assert!(parse_endpoint_address("vpn.example.com:notaport", 443).is_err());
+        assert!(parse_endpoint_address("vpn.example.com:70000", 443).is_err());
+        assert!(parse_endpoint_address("[::1", 443).is_err());
     }
 
     #[test]
     fn test_parse_ipv6_with_port_bracket_notation() {
         assert_eq!(
-            parse_endpoint_address("[2001:db8::1]:443", 8443),
+            parse_endpoint_address("[2001:db8::1]:443", 8443).unwrap(),
             "[2001:db8::1]:443"
         );
     }
@@ -1296,7 +1340,7 @@ mod tests {
     #[test]
     fn test_parse_bare_ipv6_without_port_gets_default() {
         assert_eq!(
-            parse_endpoint_address("2001:db8::1", 443),
+            parse_endpoint_address("2001:db8::1", 443).unwrap(),
             "[2001:db8::1]:443"
         );
     }

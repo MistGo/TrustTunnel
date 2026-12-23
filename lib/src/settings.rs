@@ -195,7 +195,8 @@ pub struct Settings {
     /// The metrics gathering request handler settings
     pub(crate) metrics: Option<MetricsSettings>,
     /// Path to the rules file for connection filtering.
-    /// If not specified or file doesn't exist, all connections are allowed by default.
+    /// If not specified, all connections are allowed by default. If specified,
+    /// the file must exist and parse cleanly.
     #[serde(default)]
     #[serde(skip_serializing)]
     #[serde(rename(deserialize = "rules_file"))]
@@ -1830,36 +1831,12 @@ fn deserialize_rules<'de, D>(deserializer: D) -> Result<Option<rules::RulesEngin
 where
     D: serde::de::Deserializer<'de>,
 {
-    let path = match deserialize_file_path(deserializer) {
-        Ok(path) => path,
-        Err(_) => {
-            // No rules file specified, default to allow all
-            return Ok(Some(rules::RulesEngine::default_allow()));
-        }
-    };
-
-    let content = match std::fs::read_to_string(&path) {
-        Ok(content) => content,
-        Err(e) => {
-            // Log warning but don't fail - default to allow all
-            eprintln!(
-                "Warning: Could not read rules file '{}': {}. Defaulting to allow all connections.",
-                path, e
-            );
-            return Ok(Some(rules::RulesEngine::default_allow()));
-        }
-    };
-
-    match parse_rules_content(&content) {
-        Ok(engine) => Ok(Some(engine)),
-        Err(e) => {
-            eprintln!(
-                "Warning: Could not parse rules file '{}': {}. Defaulting to allow all connections.",
-                path, e
-            );
-            Ok(Some(rules::RulesEngine::default_allow()))
-        }
-    }
+    let path = deserialize_file_path(deserializer)?;
+    let content = std::fs::read_to_string(&path).map_err(|e| {
+        serde::de::Error::custom(format!("Couldn't read rules file '{}': {}", path, e))
+    })?;
+    let engine = parse_rules_content(&content).map_err(serde::de::Error::custom)?;
+    Ok(Some(engine))
 }
 
 /// Parse rules file contents into a rules engine.

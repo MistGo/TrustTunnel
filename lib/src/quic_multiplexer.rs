@@ -20,7 +20,11 @@ use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
-const TOKEN_PREFIX_SIZE: usize = 16;
+const RETRY_TOKEN_KEY_SIZE: usize = 32;
+const RETRY_TOKEN_TIMESTAMP_SIZE: usize = 8;
+const RETRY_TOKEN_HMAC_SIZE: usize = 32;
+const RETRY_TOKEN_MAX_AGE_SECS: u64 = 60;
+const MIN_INITIAL_PACKET_SIZE: usize = 1200;
 const MUX_ID_FMT: &str = "QMUX={}";
 const SOCKET_ID_FMT: &str = "QSOCK={}";
 
@@ -44,7 +48,7 @@ pub(crate) struct QuicMultiplexer {
     deadlines: HashMap<quiche::ConnectionId<'static>, Instant>,
     closest_deadline: Option<Instant>,
     tls_demux: Arc<std::sync::RwLock<TlsDemux>>,
-    token_prefix: [u8; TOKEN_PREFIX_SIZE],
+    retry_token_key: [u8; RETRY_TOKEN_KEY_SIZE],
     id: log_utils::IdChain<u64>,
     next_socket_id: Arc<AtomicU64>,
 }
@@ -165,7 +169,7 @@ impl QuicMultiplexer {
             deadlines: Default::default(),
             closest_deadline: None,
             tls_demux,
-            token_prefix: ring::rand::generate(&ring::rand::SystemRandom::new())
+            retry_token_key: ring::rand::generate(&ring::rand::SystemRandom::new())
                 .unwrap()
                 .expose(),
             id: log_utils::IdChain::from(log_utils::IdItem::new(MUX_ID_FMT, 0)),
@@ -321,7 +325,7 @@ impl QuicMultiplexer {
         packet: &mut [u8],
     ) -> Option<Either<QuicSocket, BackgroundConnection>> {
         let (quic_conn, err) = match self.connections.get(&header.dcid) {
-            None => match self.on_unknown_quic_packet(peer, header) {
+            None => match self.on_unknown_quic_packet(peer, header, packet.len()) {
                 Ok(UnknownPacketStatus::Process) => {
                     match self.on_new_connection(peer, header, packet) {
                         Ok(x) => return Some(x.map_right(BackgroundConnection::with_conn)),
@@ -413,11 +417,18 @@ impl QuicMultiplexer {
         &self,
         peer: &SocketAddr,
         header: &quiche::Header<'_>,
+        packet_len: usize,
     ) -> io::Result<UnknownPacketStatus> {
         if !matches!(header.ty, quiche::Type::Initial) {
             return Err(io::Error::other(format!(
                 "Unexpected packet type: {:?}",
                 header
+            )));
+        }
+        if packet_len < MIN_INITIAL_PACKET_SIZE {
+            return Err(io::Error::other(format!(
+                "Initial packet is too small: {} bytes",
+                packet_len
             )));
         }
 
@@ -456,7 +467,7 @@ impl QuicMultiplexer {
                 &header.scid,
                 &header.dcid,
                 &scid,
-                &mint_token(header, &self.token_prefix, peer),
+                &mint_token(header, &self.retry_token_key, peer, current_unix_secs()),
                 header.version,
                 &mut out,
             )
@@ -599,8 +610,13 @@ impl QuicMultiplexer {
         Either<QuicSocket, Arc<std::sync::Mutex<QuicConnection>>>,
         (io::Error, Option<Arc<std::sync::Mutex<QuicConnection>>>),
     > {
-        let odcid = validate_token(&self.token_prefix, peer, header.token.as_ref().unwrap())
-            .ok_or_else(|| (io::Error::other("Invalid packet: unexpected token"), None))?;
+        let odcid = validate_token(
+            &self.retry_token_key,
+            peer,
+            header.token.as_ref().unwrap(),
+            current_unix_secs(),
+        )
+        .ok_or_else(|| (io::Error::other("Invalid packet: unexpected token"), None))?;
 
         log_id!(
             debug,
@@ -1436,33 +1452,109 @@ fn socket_addr_to_vec(addr: &SocketAddr) -> Vec<u8> {
     }
 }
 
+fn current_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn retry_token_tag(
+    key: &[u8; RETRY_TOKEN_KEY_SIZE],
+    peer: &SocketAddr,
+    timestamp: u64,
+    odcid: &[u8],
+) -> ring::hmac::Tag {
+    let hmac_key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
+    let mut ctx = ring::hmac::Context::with_key(&hmac_key);
+    ctx.update(&timestamp.to_be_bytes());
+    ctx.update(&socket_addr_to_vec(peer));
+    ctx.update(odcid);
+    ctx.sign()
+}
+
+fn mint_token_for_odcid(
+    odcid: &[u8],
+    key: &[u8; RETRY_TOKEN_KEY_SIZE],
+    peer: &SocketAddr,
+    timestamp: u64,
+) -> Vec<u8> {
+    let tag = retry_token_tag(key, peer, timestamp, odcid);
+    let mut token =
+        Vec::with_capacity(RETRY_TOKEN_TIMESTAMP_SIZE + odcid.len() + RETRY_TOKEN_HMAC_SIZE);
+    token.extend_from_slice(&timestamp.to_be_bytes());
+    token.extend_from_slice(odcid);
+    token.extend_from_slice(tag.as_ref());
+    token
+}
+
 fn mint_token(
     header: &quiche::Header,
-    prefix: &[u8; TOKEN_PREFIX_SIZE],
+    key: &[u8; RETRY_TOKEN_KEY_SIZE],
     peer: &SocketAddr,
+    timestamp: u64,
 ) -> Vec<u8> {
-    prefix
-        .iter()
-        .cloned()
-        .chain(socket_addr_to_vec(peer).iter().cloned())
-        .chain(header.dcid.iter().cloned())
-        .collect()
+    mint_token_for_odcid(&header.dcid, key, peer, timestamp)
 }
 
 fn validate_token<'a>(
-    prefix: &[u8; TOKEN_PREFIX_SIZE],
+    key: &[u8; RETRY_TOKEN_KEY_SIZE],
     peer: &SocketAddr,
     token: &'a [u8],
+    now: u64,
 ) -> Option<quiche::ConnectionId<'a>> {
-    token
-        .strip_prefix(prefix)
-        .and_then(|token| token.strip_prefix(socket_addr_to_vec(peer).as_slice()))
-        .map(quiche::ConnectionId::from_ref)
+    let min_len = RETRY_TOKEN_TIMESTAMP_SIZE + 1 + RETRY_TOKEN_HMAC_SIZE;
+    if token.len() < min_len {
+        return None;
+    }
+    let timestamp = u64::from_be_bytes(token[..RETRY_TOKEN_TIMESTAMP_SIZE].try_into().ok()?);
+    if now < timestamp || now - timestamp > RETRY_TOKEN_MAX_AGE_SECS {
+        return None;
+    }
+    let odcid_end = token.len() - RETRY_TOKEN_HMAC_SIZE;
+    let odcid = &token[RETRY_TOKEN_TIMESTAMP_SIZE..odcid_end];
+    if odcid.is_empty() || odcid.len() > quiche::MAX_CONN_ID_LEN {
+        return None;
+    }
+    let tag = &token[odcid_end..];
+    let hmac_key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
+    let mut data = Vec::with_capacity(
+        RETRY_TOKEN_TIMESTAMP_SIZE + socket_addr_to_vec(peer).len() + odcid.len(),
+    );
+    data.extend_from_slice(&timestamp.to_be_bytes());
+    data.extend_from_slice(&socket_addr_to_vec(peer));
+    data.extend_from_slice(odcid);
+    ring::hmac::verify(&hmac_key, &data, tag).ok()?;
+    Some(quiche::ConnectionId::from_ref(odcid))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::order_writable_streams;
+    use super::{
+        mint_token_for_odcid, order_writable_streams, validate_token, RETRY_TOKEN_KEY_SIZE,
+        RETRY_TOKEN_MAX_AGE_SECS,
+    };
+    use std::net::SocketAddr;
+
+    #[test]
+    fn retry_token_is_bound_to_peer_key_and_time() {
+        let key = [7_u8; RETRY_TOKEN_KEY_SIZE];
+        let other_key = [8_u8; RETRY_TOKEN_KEY_SIZE];
+        let peer: SocketAddr = "127.0.0.1:12345".parse().unwrap();
+        let other_peer: SocketAddr = "127.0.0.1:12346".parse().unwrap();
+        let now = 1_000_000_u64;
+        let token = mint_token_for_odcid(b"odcid", &key, &peer, now);
+
+        let parsed = validate_token(&key, &peer, &token, now + 1).unwrap();
+        assert_eq!(&parsed.to_vec()[..], b"odcid");
+        assert!(validate_token(&other_key, &peer, &token, now).is_none());
+        assert!(validate_token(&key, &other_peer, &token, now).is_none());
+        assert!(validate_token(&key, &peer, &token, now + RETRY_TOKEN_MAX_AGE_SECS + 1).is_none());
+
+        let mut tampered = token.clone();
+        *tampered.last_mut().unwrap() ^= 1;
+        assert!(validate_token(&key, &peer, &tampered, now).is_none());
+    }
 
     #[test]
     fn writable_streams_take_turns() {
