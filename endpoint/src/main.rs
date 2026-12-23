@@ -849,11 +849,10 @@ fn main() {
         }
     };
 
-    #[allow(clippy::await_holding_lock)]
     let interrupt_task = async move {
         tokio::signal::ctrl_c().await.unwrap();
         shutdown.lock().unwrap().submit();
-        shutdown.lock().unwrap().completion().await
+        Shutdown::wait_completion(&shutdown).await
     };
 
     let exit_code = rt.block_on(async move {

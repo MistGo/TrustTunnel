@@ -233,11 +233,13 @@ impl Tunnel {
             let update_metrics = {
                 let metrics = context.metrics.clone();
                 move |direction, n| match direction {
+                    // Incoming (peer -> client) is downloaded by clients.
                     pipe::SimplexDirection::Incoming => {
-                        metrics.add_inbound_bytes(protocol, username.as_deref(), n)
-                    }
-                    pipe::SimplexDirection::Outgoing => {
                         metrics.add_outbound_bytes(protocol, username.as_deref(), n)
+                    }
+                    // Outgoing (client -> peer) is uploaded by clients.
+                    pipe::SimplexDirection::Outgoing => {
+                        metrics.add_inbound_bytes(protocol, username.as_deref(), n)
                     }
                 }
             };
