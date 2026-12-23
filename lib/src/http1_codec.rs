@@ -151,7 +151,9 @@ where
                     log_utils::CONNECTION_ID_FMT,
                     self.next_request_id.next().unwrap(),
                 ));
-                let insert_connection_close = request.method == http::Method::CONNECT;
+                // This codec handles only one request per connection: the next
+                // listener call pumps the body and never parses another request.
+                let insert_connection_close = true;
                 Ok(RequestStatus::Complete(Box::new(Stream {
                     source: StreamSource {
                         request,
@@ -213,9 +215,11 @@ where
                         }
                         State::RequestInProgress(x) => {
                             x.buffer = BytesMut::with_capacity(self.upload_buffer_size);
-                            match self.upload_tx.send(bytes.freeze()).await {
-                                Ok(_) => (),
-                                Err(_) => return Err(io::Error::from(ErrorKind::UnexpectedEof)),
+                            if self.upload_tx.send(bytes.freeze()).await.is_err() {
+                                // The request source was dropped (for example after an
+                                // early error response). Flush the queued response and
+                                // close instead of discarding it with an EOF error.
+                                return self.graceful_shutdown().await.map(|()| None);
                             }
                         }
                     },
@@ -246,7 +250,7 @@ where
     }
 
     async fn graceful_shutdown(&mut self) -> io::Result<()> {
-        if let Ok(mut chunk) = self.download_rx.try_recv() {
+        while let Ok(mut chunk) = self.download_rx.try_recv() {
             self.transport_stream.write_all_buf(&mut chunk).await?;
         }
         self.transport_stream.flush().await?;
