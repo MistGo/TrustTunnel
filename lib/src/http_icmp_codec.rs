@@ -15,6 +15,17 @@
 use crate::{downstream, forwarder, http_datagram_codec, icmp_utils, net_utils};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use ring::rand::SecureRandom;
+use std::sync::OnceLock;
+
+/// Maximum ICMP echo payload generated for a tunneled request. The field in
+/// the wire format is a u16, but an oversized payload would also exceed the IP
+/// packet limit and waste CPU on every packet.
+const MAX_ECHO_DATA_SIZE: usize = 65_507;
+
+fn icmp_rng() -> &'static ring::rand::SystemRandom {
+    static RNG: OnceLock<ring::rand::SystemRandom> = OnceLock::new();
+    RNG.get_or_init(ring::rand::SystemRandom::new)
+}
 
 const ICMPPKT_ID_SIZE: usize = 2;
 const ICMPPKT_ADDR_SIZE: usize = 16;
@@ -51,9 +62,13 @@ impl http_datagram_codec::Decoder for Decoder {
 
                 let ttl = raw.get_u8();
 
-                let data_size = raw.get_u16() as usize;
+                let data_size = std::cmp::min(raw.get_u16() as usize, MAX_ECHO_DATA_SIZE);
                 let mut data = vec![0_u8; data_size];
-                ring::rand::SystemRandom::new().fill(&mut data).unwrap();
+                if icmp_rng().fill(&mut data).is_err() {
+                    // Keep the request deterministic instead of panicking the
+                    // endpoint task if the OS RNG is temporarily unavailable.
+                    data.fill(0);
+                }
 
                 let echo = icmp_utils::Echo {
                     code: 0,

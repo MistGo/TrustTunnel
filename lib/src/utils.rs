@@ -5,17 +5,21 @@ use std::io;
 use std::io::{BufReader, ErrorKind, Read};
 
 pub fn hex_dump(buf: &[u8]) -> String {
-    buf.iter()
-        .fold(String::with_capacity(2 * buf.len()), |str, b| {
-            str + format!("{:02x}", b).as_str()
-        })
+    use std::fmt::Write;
+    let mut out = String::with_capacity(2 * buf.len());
+    for b in buf {
+        let _ = write!(out, "{:02x}", b);
+    }
+    out
 }
 
 pub fn hex_dump_uppercase(buf: &[u8]) -> String {
-    buf.iter()
-        .fold(String::with_capacity(2 * buf.len()), |str, b| {
-            str + format!("{:02X}", b).as_str()
-        })
+    use std::fmt::Write;
+    let mut out = String::with_capacity(2 * buf.len());
+    for b in buf {
+        let _ = write!(out, "{:02X}", b);
+    }
+    out
 }
 
 /// Can hold either of the options

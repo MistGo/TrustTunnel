@@ -112,7 +112,9 @@ impl forwarder::UdpDatagramPipeShared for DatagramTransceiverShared {
                 return Err(io::Error::other(format!("SOCKS protocol error: {}", x)))
             }
             Err(socks5_client::Error::Authentication(x)) => {
-                self.associations.lock().unwrap().clear();
+                // Keep existing associations: failing to open one new
+                // association must not silently drop healthy flows without
+                // sending UdpClose notifications to the pipe.
                 return Err(io::Error::other(format!("Authentication error: {}", x)));
             }
         };
@@ -404,9 +406,11 @@ impl DatagramSource {
             self.pending_closures
                 .extend(a.peers.into_iter().map(|peer| {
                     (
+                        // UdpClose carries the forward-oriented key (client
+                        // source -> target peer), matching udp_connections.
                         forwarder::UdpDatagramMeta {
-                            source: peer,
-                            destination: *source,
+                            source: *source,
+                            destination: peer,
                         },
                         io::Error::new(error.kind(), error.to_string()),
                     )

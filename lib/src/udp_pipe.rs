@@ -4,9 +4,15 @@ use futures::future;
 use futures::future::Either;
 use std::collections::HashMap;
 use std::io;
+use std::io::ErrorKind;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::time::Instant;
+
+/// Upper bound on simultaneously tracked UDP "connections" per multiplexer.
+/// The 4-tuple keys are supplied by the client, so without a limit an
+/// authenticated client could exhaust sockets and memory.
+const MAX_UDP_CONNECTIONS_PER_TUNNEL: usize = 1024;
 
 pub(crate) struct DuplexPipe<F: Send + Sync> {
     left_pipe: LeftPipe<F>,
@@ -71,12 +77,31 @@ impl<F: Fn(pipe::SimplexDirection, usize) + Send + Sync> LeftPipe<F> {
             }
 
             let datagram_len = datagram.payload.len();
-            match self.sink.write(datagram).await? {
-                datagram_pipe::SendStatus::Sent => {
+            let meta = forwarder::UdpDatagramMeta::from(&datagram.meta);
+            match self.sink.write(datagram).await {
+                Ok(datagram_pipe::SendStatus::Sent) => {
                     (self.shared.update_metrics)(self.direction, datagram_len);
                 }
-                datagram_pipe::SendStatus::Dropped => {
+                Ok(datagram_pipe::SendStatus::Dropped) => {
                     log_id!(trace, self.source.id(), "--> Datagram dropped")
+                }
+                Err(e) => {
+                    // A failure of one flow must not tear down the whole UDP
+                    // multiplexer: drop the packet and retire this connection
+                    // so the next packet can recreate it.
+                    log_id!(
+                        debug,
+                        self.source.id(),
+                        "--> Dropping UDP packet after send error: meta={:?}, error={}",
+                        meta,
+                        e
+                    );
+                    if let Some(c) = self.shared.udp_connections.lock().unwrap().remove(&meta) {
+                        log_id!(debug, c.log_id, "UDP connection closed after send error");
+                    }
+                    self.shared
+                        .forwarder_shared
+                        .on_connection_closed(&meta.reversed());
                 }
             }
         }
@@ -95,8 +120,26 @@ impl<F: Fn(pipe::SimplexDirection, usize) + Send + Sync> LeftPipe<F> {
         }
 
         let is_plain_dns = meta.destination.port() == net_utils::PLAIN_DNS_PORT_NUMBER;
+        let forward_meta = forwarder::UdpDatagramMeta::from(meta);
+        {
+            let connections = self.shared.udp_connections.lock().unwrap();
+            if connections.len() >= MAX_UDP_CONNECTIONS_PER_TUNNEL {
+                return Err(io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "Too many active UDP connections in the tunnel",
+                ));
+            }
+        }
+
+        // Register with the forwarder first: if it fails or is cancelled while
+        // awaiting, no stale entry is left in `udp_connections`.
+        self.shared
+            .forwarder_shared
+            .on_new_udp_connection(meta)
+            .await?;
+
         self.shared.udp_connections.lock().unwrap().insert(
-            forwarder::UdpDatagramMeta::from(meta),
+            forward_meta,
             UdpConnection {
                 last_activity: Instant::now(),
                 plain_dns_info: is_plain_dns.then_some(PlainDnsInfo { pending_queries: 0 }),
@@ -107,17 +150,12 @@ impl<F: Fn(pipe::SimplexDirection, usize) + Send + Sync> LeftPipe<F> {
             },
         );
 
-        self.shared
-            .forwarder_shared
-            .on_new_udp_connection(meta)
-            .await?;
-
         if let Some(c) = self
             .shared
             .udp_connections
             .lock()
             .unwrap()
-            .get_mut(&forwarder::UdpDatagramMeta::from(meta))
+            .get_mut(&forward_meta)
         {
             c.register_outgoing_packet()
         }
@@ -140,6 +178,9 @@ impl<F: Fn(pipe::SimplexDirection, usize) + Send + Sync> RightPipe<F> {
                             e
                         );
                     }
+                    self.shared
+                        .forwarder_shared
+                        .on_connection_closed(&meta.reversed());
                     continue;
                 }
             };
@@ -283,8 +324,10 @@ impl<F: Fn(pipe::SimplexDirection, usize) + Send + Sync> datagram_pipe::DuplexPi
     for DuplexPipe<F>
 {
     async fn exchange(&mut self) -> io::Result<()> {
+        // A zero or extremely small timeout must not turn the timer into a busy loop.
+        let tick = (self.timeout / 4).max(Duration::from_millis(100));
         loop {
-            match tokio::time::timeout(self.timeout / 4, self.exchange_once()).await {
+            match tokio::time::timeout(tick, self.exchange_once()).await {
                 Ok(x) => return x,
                 Err(_) => self.on_timer_tick(),
             }

@@ -14,7 +14,7 @@ use std::io;
 use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr};
 use std::ops::Bound;
-use std::os::unix::io::AsRawFd;
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::{Arc, Mutex};
 use tokio::io::unix::AsyncFd;
 use tokio::sync::{mpsc, RwLock};
@@ -32,10 +32,14 @@ struct ReplyWaiter {
     waker_tx: mpsc::Sender<(IpAddr, icmp_utils::Message)>,
 }
 
+type EchoKey = (icmp_utils::Echo, IpAddr);
+
 #[derive(Default)]
 struct Listeners {
-    reply_waiters: HashMap<icmp_utils::Echo, ReplyWaiter>,
-    deadlines: BTreeMap<Instant, LinkedList<icmp_utils::Echo>>,
+    /// Keyed by echo parameters and the target peer so identical pings from
+    /// different clients or to different hosts do not overwrite each other.
+    reply_waiters: HashMap<EchoKey, Vec<ReplyWaiter>>,
+    deadlines: BTreeMap<Instant, LinkedList<EchoKey>>,
 }
 
 #[derive(Default)]
@@ -132,27 +136,36 @@ impl IcmpForwarder {
                 Some(x) => x,
             };
 
-            let mut listeners = self.shared.listeners.lock().unwrap();
-            match listeners.reply_waiters.get(&request) {
-                None => {
-                    debug!("Reply waiter not found: peer={}, reply={:?}", peer, reply);
-                    continue;
+            let key = (request.clone(), peer);
+            let waiter = {
+                let mut listeners = self.shared.listeners.lock().unwrap();
+                let waiter = listeners
+                    .reply_waiters
+                    .get_mut(&key)
+                    .and_then(|waiters| waiters.pop());
+                if listeners.reply_waiters.get(&key).is_some_and(Vec::is_empty) {
+                    listeners.reply_waiters.remove(&key);
                 }
-                Some(ReplyWaiter { waker_tx, .. }) => match waker_tx.try_send((peer, reply)) {
-                    Ok(_) => (),
-                    Err(mpsc::error::TrySendError::Closed((peer, message))) => {
-                        debug!(
-                            "Listener closed: peer={} request={:?} reply={:?}",
-                            peer, request, message
-                        );
-                        listeners.reply_waiters.remove(&request);
-                    }
-                    Err(mpsc::error::TrySendError::Full((peer, message))) => {
-                        debug!("Dropping message due to queue overflow: peer={} request={:?} reply={:?}",
-                                peer, request, message);
-                        listeners.reply_waiters.remove(&request);
-                    }
-                },
+                waiter
+            };
+            let Some(waiter) = waiter else {
+                debug!("Reply waiter not found: peer={}, reply={:?}", peer, reply);
+                continue;
+            };
+            match waiter.waker_tx.try_send((peer, reply)) {
+                Ok(_) => (),
+                Err(mpsc::error::TrySendError::Closed((peer, message))) => {
+                    debug!(
+                        "Listener closed: peer={} request={:?} reply={:?}",
+                        peer, request, message
+                    );
+                }
+                Err(mpsc::error::TrySendError::Full((peer, message))) => {
+                    debug!(
+                        "Dropping message due to queue overflow: peer={} request={:?} reply={:?}",
+                        peer, request, message
+                    );
+                }
             }
         }
     }
@@ -213,11 +226,21 @@ impl IcmpForwarder {
                 .collect();
             for deadline in expired {
                 if let Some(requests) = listeners.deadlines.remove(&deadline) {
-                    for request in requests {
-                        if let Some(waiter) = listeners.reply_waiters.remove(&request) {
+                    for key in requests {
+                        let waiter = match listeners.reply_waiters.get_mut(&key) {
+                            None => continue,
+                            Some(waiters) => {
+                                let waiter = waiters.pop();
+                                if waiters.is_empty() {
+                                    listeners.reply_waiters.remove(&key);
+                                }
+                                waiter
+                            }
+                        };
+                        if let Some(waiter) = waiter {
                             debug!(
                                 "Request expired: peer={} request={:?}",
-                                waiter.original_peer, request
+                                waiter.original_peer, key.0
                             );
                         }
                     }
@@ -359,11 +382,6 @@ impl datagram_pipe::Sink for IcmpSink {
             }
         };
 
-        let serialized = datagram.message.serialize();
-        socket
-            .send_to(datagram.meta.peer, datagram.ttl, &serialized)
-            .await?;
-
         let deadline = Instant::now()
             + forwarder_shared
                 .core_settings
@@ -371,33 +389,47 @@ impl datagram_pipe::Sink for IcmpSink {
                 .as_ref()
                 .unwrap()
                 .request_timeout;
-        let mut listeners = forwarder_shared.listeners.lock().unwrap();
-        listeners.reply_waiters.insert(
-            echo.clone(),
-            ReplyWaiter {
-                original_peer: datagram.meta.peer,
-                waker_tx: self.tx.clone(),
-            },
-        );
+        let key: EchoKey = (echo.clone(), datagram.meta.peer);
+        {
+            // Register the waiter before sending so a reply arriving on a fast
+            // path cannot be dropped as "waiter not found".
+            let mut listeners = forwarder_shared.listeners.lock().unwrap();
+            listeners
+                .reply_waiters
+                .entry(key.clone())
+                .or_default()
+                .push(ReplyWaiter {
+                    original_peer: datagram.meta.peer,
+                    waker_tx: self.tx.clone(),
+                });
 
-        match listeners.deadlines.entry(deadline) {
-            Entry::Vacant(e) => {
-                e.insert(LinkedList::from([echo.clone()]));
-                if listeners.deadlines.len() == 1 {
-                    forwarder_shared.deadline_waker_tx.notify_one();
+            match listeners.deadlines.entry(deadline) {
+                Entry::Vacant(e) => {
+                    e.insert(LinkedList::from([key]));
+                    if listeners.deadlines.len() == 1 {
+                        forwarder_shared.deadline_waker_tx.notify_one();
+                    }
+                }
+                Entry::Occupied(mut e) => {
+                    e.get_mut().push_back(key);
                 }
             }
-            Entry::Occupied(mut e) => {
-                e.get_mut().push_back(echo.clone());
-            }
         }
+
+        let serialized = datagram.message.serialize();
+        socket
+            .send_to(datagram.meta.peer, datagram.ttl, &serialized)
+            .await?;
 
         Ok(datagram_pipe::SendStatus::Sent)
     }
 }
 
 struct RawPacketStream {
-    inner: AsyncFd<libc::c_int>,
+    inner: AsyncFd<OwnedFd>,
+    /// Serializes `set_socket_ttl` + `sendto` so concurrent requests with
+    /// different TTL values cannot overwrite each other's TTL.
+    send_lock: Mutex<()>,
 }
 
 impl RawPacketStream {
@@ -408,63 +440,80 @@ impl RawPacketStream {
             _ => unreachable!(),
         };
 
-        unsafe {
+        let fd = unsafe {
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             let fd = libc::socket(family, libc::SOCK_RAW, protocol);
             #[cfg(target_os = "macos")]
             let fd = libc::socket(family, libc::SOCK_DGRAM, protocol);
-            if fd < 0 {
-                return Err(io::Error::last_os_error());
-            }
-
-            net_utils::bind_to_interface(fd, family, if_name)?;
-
-            if family == libc::AF_INET && 0 != set_icmp_filter(fd) {
-                libc::close(fd);
-                return Err(io::Error::last_os_error());
-            }
-            if family == libc::AF_INET6 && 0 != set_icmpv6_filter(fd) {
-                libc::close(fd);
-                return Err(io::Error::last_os_error());
-            }
-
-            let socket = AsyncFd::new(fd).inspect_err(|_| {
-                libc::close(fd);
-            })?;
-
-            Ok(Self { inner: socket })
+            fd
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
         }
+        // OwnedFd closes the descriptor on every error path and lets AsyncFd
+        // deregister it before close on drop.
+        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+        let raw_fd = owned.as_raw_fd();
+
+        let flags = unsafe { libc::fcntl(raw_fd, libc::F_GETFL) };
+        if flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if unsafe { libc::fcntl(raw_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        net_utils::bind_to_interface(raw_fd, family, if_name)?;
+
+        if family == libc::AF_INET && 0 != unsafe { set_icmp_filter(raw_fd) } {
+            return Err(io::Error::last_os_error());
+        }
+        if family == libc::AF_INET6 && 0 != unsafe { set_icmpv6_filter(raw_fd) } {
+            return Err(io::Error::last_os_error());
+        }
+
+        let socket = AsyncFd::new(owned)?;
+        Ok(Self {
+            inner: socket,
+            send_lock: Mutex::new(()),
+        })
     }
 
     pub async fn send_to(&self, dst: IpAddr, ttl: u8, packet: &Bytes) -> io::Result<()> {
-        let guard = self.inner.writable().await?;
-        net_utils::set_socket_ttl(*guard.get_inner(), dst.is_ipv4(), ttl)?;
-
         let (sockaddr, sockaddr_len) = net_utils::socket_addr_to_libc(&SocketAddr::from((dst, 0)));
-        unsafe {
-            let r = libc::sendto(
-                *guard.get_inner(),
-                (*packet).as_ptr() as *const libc::c_void,
-                packet.len(),
-                0,
-                &sockaddr as *const _ as *const libc::sockaddr,
-                sockaddr_len,
-            );
-            if r < 0 {
-                return Err(io::Error::last_os_error());
-            }
-        }
-
-        Ok(())
-    }
-}
-
-impl Drop for RawPacketStream {
-    fn drop(&mut self) {
-        let fd = self.inner.get_ref();
-        unsafe {
-            if 0 != libc::close(*fd) {
-                debug!("Failed to close socket: {}", io::Error::last_os_error());
+        loop {
+            let mut guard = self.inner.writable().await?;
+            // This lock is only held across synchronous syscalls, never across
+            // an await point.
+            let _send_guard = self.send_lock.lock().unwrap();
+            let result = guard.try_io(|inner| {
+                let fd = inner.as_raw_fd();
+                net_utils::set_socket_ttl(fd, dst.is_ipv4(), ttl)?;
+                let r = unsafe {
+                    libc::sendto(
+                        fd,
+                        packet.as_ptr() as *const libc::c_void,
+                        packet.len(),
+                        0,
+                        &sockaddr as *const _ as *const libc::sockaddr,
+                        sockaddr_len,
+                    )
+                };
+                if r < 0 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            });
+            match result {
+                Ok(Ok(())) => return Ok(()),
+                Ok(Err(e))
+                    if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
+                {
+                    continue
+                }
+                Ok(Err(e)) => return Err(e),
+                Err(_would_block) => continue,
             }
         }
     }
