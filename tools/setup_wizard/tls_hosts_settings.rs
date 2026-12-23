@@ -24,20 +24,20 @@ pub struct TlsHostsSettingsResult {
     pub key_path: String,
 }
 
-pub fn build() -> TlsHostsSettingsResult {
+pub fn build() -> Result<TlsHostsSettingsResult, String> {
     loop {
         if let Some(cert) = build_with_runtime() {
             let cert_path = cert.cert_path.clone();
             let key_path = cert.key_path.clone();
-            return TlsHostsSettingsResult {
-                settings: build_settings_from_cert(cert),
+            return Ok(TlsHostsSettingsResult {
+                settings: build_settings_from_cert(cert)?,
                 cert_path,
                 key_path,
-            };
+            });
         }
         // In non-interactive mode, we can't retry
         if crate::get_mode() == Mode::NonInteractive {
-            panic!("Certificate is required in non-interactive mode");
+            return Err("Certificate is required in non-interactive mode".to_string());
         }
         println!("\nNo certificate was created. Let's try again.\n");
     }
@@ -107,7 +107,7 @@ fn ask_for_existing_cert() -> Option<Cert> {
     x
 }
 
-fn build_settings_from_cert(cert: Cert) -> TlsHostsSettings {
+fn build_settings_from_cert(cert: Cert) -> Result<TlsHostsSettings, String> {
     let hostname = cert.common_name.clone();
     let allowed_sni = ask_for_alternative_snis();
 
@@ -119,7 +119,7 @@ fn build_settings_from_cert(cert: Cert) -> TlsHostsSettings {
             allowed_sni,
         }])
         .build()
-        .expect("Couldn't build TLS hosts settings")
+        .map_err(|e| format!("Couldn't build TLS hosts settings: {e:?}"))
 }
 
 #[derive(Debug, Clone)]
@@ -207,14 +207,38 @@ fn parse_cert(cert: Either<&str, (&str, &str)>) -> Option<Cert> {
     let cert = x509_parser::parse_x509_certificate(chain.first()?.as_ref())
         .ok()?
         .1;
+    if !cert.validity.is_valid() {
+        return None;
+    }
+    if let Ok(key_pem) = fs::read_to_string(key_path) {
+        if let Ok(key_pair) = rcgen::KeyPair::from_pem(&key_pem) {
+            if cert.public_key().raw != key_pair.public_key_der().as_slice() {
+                eprintln!(
+                    "Error: private key '{key_path}' does not match certificate '{cert_path}'"
+                );
+                return None;
+            }
+        }
+    }
+    let common_name = cert
+        .subject()
+        .iter_common_name()
+        .next()
+        .and_then(|cn| cn.as_str().ok())
+        .map(str::to_string)
+        .or_else(|| {
+            cert.subject_alternative_name()
+                .ok()
+                .flatten()
+                .and_then(|san| {
+                    san.value.general_names.iter().find_map(|gn| match gn {
+                        GeneralName::DNSName(name) => Some((*name).to_string()),
+                        _ => None,
+                    })
+                })
+        })?;
     Some(Cert {
-        common_name: cert.validity.is_valid().then(|| {
-            let x = cert.subject.to_string();
-            x.as_str()
-                .strip_prefix("CN=")
-                .map(String::from)
-                .unwrap_or(x)
-        })?,
+        common_name,
         alt_names: cert
             .subject_alternative_name()
             .ok()
@@ -245,12 +269,27 @@ fn generate_cert() -> Option<Cert> {
                     Some(DEFAULT_HOSTNAME.into()),
                 )
             });
+        if !crate::acme::validate_domain(&name) {
+            eprintln!("Error: invalid hostname '{name}'");
+            return None;
+        }
         (name.clone(), vec![name.clone(), format!("*.{}", name)])
     };
-    let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
-        .expect("Failed to generate key pair");
+    let key_pair = match rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256) {
+        Ok(key_pair) => key_pair,
+        Err(e) => {
+            eprintln!("Error: failed to generate key pair: {e}");
+            return None;
+        }
+    };
 
-    let mut params = rcgen::CertificateParams::new(alt_names.clone()).unwrap();
+    let mut params = match rcgen::CertificateParams::new(alt_names.clone()) {
+        Ok(params) => params,
+        Err(e) => {
+            eprintln!("Error: invalid certificate parameters: {e}");
+            return None;
+        }
+    };
     let now = chrono::Local::now();
     let end_date = now
         .checked_add_days(chrono::Days::new(DEFAULT_CERTIFICATE_DURATION_DAYS))
@@ -265,9 +304,13 @@ fn generate_cert() -> Option<Cert> {
         .distinguished_name
         .push(DnType::CommonName, &common_name);
 
-    let cert = params
-        .self_signed(&key_pair)
-        .expect("Failed to generate self-signed cert");
+    let cert = match params.self_signed(&key_pair) {
+        Ok(cert) => cert,
+        Err(e) => {
+            eprintln!("Error: failed to generate self-signed certificate: {e}");
+            return None;
+        }
+    };
     let cert_path = format!("{DEFAULT_CERTIFICATE_FOLDER}/cert.pem");
     if !checked_overwrite(&cert_path, "Overwrite the existing certificate file?") {
         return None;
@@ -278,21 +321,32 @@ fn generate_cert() -> Option<Cert> {
         return None;
     }
 
-    fs::create_dir_all(Path::new(&cert_path).parent().unwrap())
-        .expect("Couldn't create certificate directory path");
     if key_path != cert_path {
-        fs::write(&cert_path, cert.pem()).expect("Couldn't write the certificate into a file");
+        if let Err(e) = fs::create_dir_all(Path::new(&cert_path).parent().unwrap()) {
+            eprintln!("Error: couldn't create certificate directory: {e}");
+            return None;
+        }
+        if let Err(e) = fs::write(&cert_path, cert.pem()) {
+            eprintln!("Error: couldn't write certificate to '{cert_path}': {e}");
+            return None;
+        }
         println!("The generated certificate is stored in file: {}", cert_path);
 
-        fs::create_dir_all(Path::new(&key_path).parent().unwrap())
-            .expect("Couldn't create private key directory path");
-        write_secret_file(&key_path, &key_pair.serialize_pem())
-            .expect("Couldn't write the private key into a file");
+        if let Err(e) = fs::create_dir_all(Path::new(&key_path).parent().unwrap()) {
+            eprintln!("Error: couldn't create private key directory: {e}");
+            return None;
+        }
+        if let Err(e) = write_secret_file(&key_path, &key_pair.serialize_pem()) {
+            eprintln!("Error: couldn't write private key to '{key_path}': {e}");
+            return None;
+        }
     } else {
         let mut combined = cert.pem().to_string();
         combined.push_str(&key_pair.serialize_pem());
-        write_secret_file(&cert_path, &combined)
-            .expect("Couldn't write the certificate and private key into a file");
+        if let Err(e) = write_secret_file(&cert_path, &combined) {
+            eprintln!("Error: couldn't write certificate and key to '{cert_path}': {e}");
+            return None;
+        }
         println!(
             "The generated certificate and private key are stored in file: {}",
             cert_path
@@ -322,12 +376,21 @@ fn save_issued_cert(issued: IssuedCert, interactive: bool) -> Option<Cert> {
         }
     }
 
-    fs::create_dir_all(DEFAULT_CERTIFICATE_FOLDER).expect("Couldn't create certificate directory");
+    if let Err(e) = fs::create_dir_all(DEFAULT_CERTIFICATE_FOLDER) {
+        eprintln!("Error: couldn't create certificate directory: {e}");
+        return None;
+    }
 
-    fs::write(&cert_path, &issued.cert_pem).expect("Couldn't write the certificate to file");
+    if let Err(e) = fs::write(&cert_path, &issued.cert_pem) {
+        eprintln!("Error: couldn't write certificate to '{cert_path}': {e}");
+        return None;
+    }
     println!("Certificate saved to: {}", cert_path);
 
-    write_secret_file(&key_path, &issued.key_pem).expect("Couldn't write the private key to file");
+    if let Err(e) = write_secret_file(&key_path, &issued.key_pem) {
+        eprintln!("Error: couldn't write private key to '{key_path}': {e}");
+        return None;
+    }
     println!("Private key saved to: {}", key_path);
 
     let expiration_date = parse_cert_expiration(&issued.cert_pem).unwrap_or_else(|| {
@@ -403,7 +466,13 @@ fn generate_letsencrypt_cert() -> Option<Cert> {
     };
 
     // Run the async ACME flow
-    let runtime = tokio::runtime::Runtime::new().expect("Failed to create tokio runtime");
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            eprintln!("Error: failed to create runtime: {e}");
+            return None;
+        }
+    };
     let result = runtime.block_on(issue_certificate(config));
 
     match result {
@@ -439,34 +508,36 @@ fn generate_letsencrypt_cert() -> Option<Cert> {
 fn generate_letsencrypt_cert_noninteractive() -> Option<Cert> {
     let predefined = crate::get_predefined_params();
 
-    let domain = predefined
-        .hostname
-        .clone()
-        .expect("Hostname is required for Let's Encrypt in non-interactive mode");
+    let Some(domain) = predefined.hostname.clone() else {
+        eprintln!("Error: hostname is required for Let's Encrypt in non-interactive mode");
+        return None;
+    };
     if !validate_domain(&domain) {
         eprintln!("Invalid domain format: {}", domain);
         return None;
     }
-    let email = predefined
-        .acme_email
-        .clone()
-        .expect("ACME email is required for Let's Encrypt in non-interactive mode");
+    let Some(email) = predefined.acme_email.clone() else {
+        eprintln!("Error: ACME email is required for Let's Encrypt in non-interactive mode");
+        return None;
+    };
     if !validate_email(&email) {
         eprintln!("Invalid email format: {}", email);
         return None;
     }
-    let challenge_method = predefined
-        .acme_challenge
-        .clone()
-        .map(|s| {
-            let method = s.parse::<ChallengeMethod>()
-                .expect("Invalid challenge method");
-            if method == ChallengeMethod::Dns01 {
-                panic!("DNS-01 challenge is not supported in non-interactive mode (requires manual DNS record confirmation)");
+    let challenge_method = match predefined.acme_challenge.clone() {
+        Some(value) => match value.parse::<ChallengeMethod>() {
+            Ok(ChallengeMethod::Dns01) => {
+                eprintln!("Error: DNS-01 challenge is not supported in non-interactive mode");
+                return None;
             }
-            method
-        })
-        .unwrap_or(ChallengeMethod::Http01);
+            Ok(method) => method,
+            Err(_) => {
+                eprintln!("Error: invalid ACME challenge method '{value}'");
+                return None;
+            }
+        },
+        None => ChallengeMethod::Http01,
+    };
     let use_staging = predefined.acme_staging;
 
     drop(predefined);
@@ -482,7 +553,13 @@ fn generate_letsencrypt_cert_noninteractive() -> Option<Cert> {
         use_staging,
     };
 
-    let runtime = tokio::runtime::Runtime::new().expect("Failed to create tokio runtime");
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            eprintln!("Error: failed to create runtime: {e}");
+            return None;
+        }
+    };
     let result = runtime.block_on(issue_certificate(config));
 
     match result {
@@ -496,14 +573,14 @@ fn generate_letsencrypt_cert_noninteractive() -> Option<Cert> {
 
 fn load_provided_cert_noninteractive() -> Option<Cert> {
     let predefined = crate::get_predefined_params();
-    let cert_chain_path = predefined
-        .cert_chain_path
-        .clone()
-        .expect("Certificate chain path is required for provided cert type");
-    let cert_key_path = predefined
-        .cert_key_path
-        .clone()
-        .expect("Certificate key path is required for provided cert type");
+    let Some(cert_chain_path) = predefined.cert_chain_path.clone() else {
+        eprintln!("Error: certificate chain path is required for provided cert type");
+        return None;
+    };
+    let Some(cert_key_path) = predefined.cert_key_path.clone() else {
+        eprintln!("Error: certificate key path is required for provided cert type");
+        return None;
+    };
     drop(predefined);
 
     let cert = parse_cert(Either::Right((&cert_chain_path, &cert_key_path)));

@@ -49,6 +49,30 @@ pub(crate) async fn listen(
     }
 }
 
+struct ActiveTestGuard {
+    manager: Arc<SpeedtestManager>,
+    active_changed: Arc<tokio::sync::Notify>,
+}
+
+impl ActiveTestGuard {
+    fn new(manager: Arc<SpeedtestManager>, active_changed: Arc<tokio::sync::Notify>) -> Self {
+        manager.running_tests_num.fetch_add(1, Ordering::AcqRel);
+        Self {
+            manager,
+            active_changed,
+        }
+    }
+}
+
+impl Drop for ActiveTestGuard {
+    fn drop(&mut self) {
+        self.manager
+            .running_tests_num
+            .fetch_sub(1, Ordering::AcqRel);
+        self.active_changed.notify_one();
+    }
+}
+
 async fn listen_inner(
     codec: &mut dyn HttpCodec,
     timeout: Duration,
@@ -56,29 +80,48 @@ async fn listen_inner(
     log_id: &log_utils::IdChain<u64>,
 ) {
     let manager = Arc::new(SpeedtestManager::default());
+    let active_changed = Arc::new(tokio::sync::Notify::new());
     loop {
-        match tokio::time::timeout(timeout, codec.listen()).await {
-            Ok(Ok(Some(x))) => {
+        let listen_result = {
+            let listen = codec.listen();
+            tokio::pin!(listen);
+            loop {
+                tokio::select! {
+                    r = &mut listen => break Some(r),
+                    _ = active_changed.notified(),
+                        if manager.running_tests_num.load(Ordering::Acquire) > 0 => continue,
+                    _ = tokio::time::sleep(timeout),
+                        if manager.running_tests_num.load(Ordering::Acquire) == 0 => break None,
+                }
+            }
+        };
+        let Some(result) = listen_result else {
+            log_id!(debug, log_id, "Closing due to timeout");
+            if let Err(e) = codec.graceful_shutdown().await {
+                log_id!(debug, log_id, "Failed to shut down session: {}", e);
+            }
+            break;
+        };
+        match result {
+            Ok(Some(x)) => {
                 let request_headers = x.request().request();
                 log_id!(trace, x.id(), "Received request: {:?}", request_headers);
                 match prepare_speedtest(request_headers, base_path) {
                     Ok(Speedtest::Download(n)) => {
-                        manager.running_tests_num.fetch_add(1, Ordering::AcqRel);
+                        let guard = ActiveTestGuard::new(manager.clone(), active_changed.clone());
                         tokio::spawn({
-                            let manager = manager.clone();
                             async move {
-                                run_download_test(x, n).await;
-                                manager.running_tests_num.fetch_sub(1, Ordering::AcqRel);
+                                let _guard = guard;
+                                run_download_test(x, n, timeout).await;
                             }
                         });
                     }
                     Ok(Speedtest::Upload(n)) => {
+                        let guard = ActiveTestGuard::new(manager.clone(), active_changed.clone());
                         tokio::spawn({
-                            manager.running_tests_num.fetch_add(1, Ordering::AcqRel);
-                            let manager = manager.clone();
                             async move {
-                                run_upload_test(x, n).await;
-                                manager.running_tests_num.fetch_sub(1, Ordering::AcqRel);
+                                let _guard = guard;
+                                run_upload_test(x, n, timeout).await;
                             }
                         });
                     }
@@ -95,28 +138,16 @@ async fn listen_inner(
                     }
                 }
             }
-            Ok(Ok(None)) => {
+            Ok(None) => {
                 log_id!(trace, log_id, "Connection closed");
                 break;
             }
-            Ok(Err(ref e)) if e.kind() == ErrorKind::UnexpectedEof => {
+            Err(ref e) if e.kind() == ErrorKind::UnexpectedEof => {
                 log_id!(trace, log_id, "Connection closed");
                 break;
             }
-            Ok(Err(e)) => {
+            Err(e) => {
                 log_id!(debug, log_id, "Session error: {}", e);
-                break;
-            }
-            Err(_elapsed) if manager.running_tests_num.load(Ordering::Acquire) > 0 => log_id!(
-                trace,
-                log_id,
-                "Ignoring timeout due to there are some uncompleted tests"
-            ),
-            Err(_elapsed) => {
-                log_id!(debug, log_id, "Closing due to timeout");
-                if let Err(e) = codec.graceful_shutdown().await {
-                    log_id!(debug, log_id, "Failed to shut down session: {}", e);
-                }
                 break;
             }
         }
@@ -129,12 +160,14 @@ fn prepare_speedtest(
 ) -> Result<Speedtest, String> {
     let original_path = request.uri.path();
     let path = if let Some(base_path) = base_path {
-        if let Some(x) = original_path.strip_prefix(base_path) {
-            if x.starts_with('/') {
-                Cow::Borrowed(x)
-            } else {
-                Cow::Owned(format!("/{x}"))
-            }
+        let base = base_path.trim_end_matches('/');
+        if original_path == base {
+            Cow::Borrowed("/")
+        } else if let Some(x) = original_path
+            .strip_prefix(base)
+            .filter(|x| x.starts_with('/'))
+        {
+            Cow::Borrowed(x)
         } else {
             Cow::Borrowed(original_path)
         }
@@ -168,7 +201,7 @@ fn prepare_speedtest(
     }
 }
 
-async fn run_download_test(stream: Box<dyn http_codec::Stream>, n: u32) {
+async fn run_download_test(stream: Box<dyn http_codec::Stream>, n: u32, timeout: Duration) {
     let log_id = stream.id();
     log_id!(trace, log_id, "Running download test");
 
@@ -195,31 +228,46 @@ async fn run_download_test(stream: Box<dyn http_codec::Stream>, n: u32) {
     let mut n = n as usize;
     while n > 0 {
         let chunk_length = std::cmp::min(CHUNK.len(), n);
-        let chunk = CHUNK.slice(..chunk_length);
+        let mut chunk = CHUNK.slice(..chunk_length);
 
-        match sink.write(chunk) {
-            Ok(unsent) => n = n.saturating_sub(chunk_length - unsent.len()),
-            Err(e) => {
-                log_id!(
-                    debug,
-                    log_id,
-                    "Failed to send chunk: error='{}', remaining unsent {} bytes",
-                    e,
-                    n
-                );
-                return;
+        while !chunk.is_empty() {
+            let current_len = chunk.len();
+            let unsent = match sink.write(chunk) {
+                Ok(unsent) => unsent,
+                Err(e) => {
+                    log_id!(
+                        debug,
+                        log_id,
+                        "Failed to send chunk: error='{}', remaining unsent {} bytes",
+                        e,
+                        n
+                    );
+                    return;
+                }
+            };
+            let sent = current_len - unsent.len();
+            n = n.saturating_sub(sent);
+            chunk = unsent;
+
+            if !chunk.is_empty() {
+                match tokio::time::timeout(timeout, sink.wait_writable()).await {
+                    Ok(Ok(())) => (),
+                    Ok(Err(e)) => {
+                        log_id!(
+                            debug,
+                            log_id,
+                            "Error on stream: error='{}', remaining unsent {} bytes",
+                            e,
+                            n + chunk.len()
+                        );
+                        return;
+                    }
+                    Err(_) => {
+                        log_id!(debug, log_id, "Download test timed out");
+                        return;
+                    }
+                }
             }
-        }
-
-        if let Err(e) = sink.wait_writable().await {
-            log_id!(
-                debug,
-                log_id,
-                "Error on stream: error='{}', remaining unsent {} bytes",
-                e,
-                n
-            );
-            return;
         }
     }
 
@@ -228,7 +276,7 @@ async fn run_download_test(stream: Box<dyn http_codec::Stream>, n: u32) {
     }
 }
 
-async fn run_upload_test(stream: Box<dyn http_codec::Stream>, n: u32) {
+async fn run_upload_test(stream: Box<dyn http_codec::Stream>, n: u32, timeout: Duration) {
     let log_id = stream.id();
     log_id!(trace, log_id, "Running upload test");
     let (request, respond) = stream.split();
@@ -236,7 +284,14 @@ async fn run_upload_test(stream: Box<dyn http_codec::Stream>, n: u32) {
     let mut source = request.finalize();
     let mut n = n as usize;
     while n > 0 {
-        match source.read().await {
+        let read_result = match tokio::time::timeout(timeout, source.read()).await {
+            Ok(result) => result,
+            Err(_) => {
+                log_id!(debug, log_id, "Upload test timed out");
+                return;
+            }
+        };
+        match read_result {
             Ok(pipe::Data::Chunk(x)) => {
                 n = n.saturating_sub(x.len());
                 if let Err(e) = source.consume(x.len()) {

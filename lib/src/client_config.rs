@@ -110,21 +110,57 @@ pub fn subscription_url_host<'a>(
 /// and no certificate is embedded for that host in the exported config, so its
 /// certificate must be verifiable by system CAs. Otherwise the URL points at a
 /// main host, whose certificate is embedded in the exported config.
-pub fn validate_subscription_url_host(hosts: &TlsHostsSettings) -> Result<(), String> {
-    let Some(host) = hosts.subscription_hosts.first() else {
-        return Ok(());
-    };
-
-    if cert_verification::is_system_verifiable(&host.cert_chain_path, &host.hostname) {
-        return Ok(());
+pub fn validate_subscription_url_host(
+    hosts: &TlsHostsSettings,
+    main_hostname: Option<&str>,
+) -> Result<(), String> {
+    if let Some(host) = hosts.subscription_hosts.first() {
+        if cert_verification::is_system_verifiable(&host.cert_chain_path, &host.hostname) {
+            return Ok(());
+        }
+        return Err(format!(
+            "the certificate of the subscription host '{}' is not verifiable by system CAs; \
+             no certificate is embedded for a dedicated subscription host in the exported \
+             config, so clients would not be able to fetch the subscription from it",
+            host.hostname
+        ));
     }
 
-    Err(format!(
-        "the certificate of the subscription host '{}' is not verifiable by system CAs; \
-         no certificate is embedded for a dedicated subscription host in the exported \
-         config, so clients would not be able to fetch the subscription from it",
-        host.hostname
-    ))
+    if let Some(name) = main_hostname {
+        let Some(host) = hosts.main_hosts.iter().find(|h| h.hostname == name) else {
+            return Err(format!(
+                "subscription hostname '{}' does not match any main host",
+                name
+            ));
+        };
+        let embedded = hosts
+            .main_hosts
+            .first()
+            .is_some_and(|first| first.hostname == host.hostname);
+        if !embedded
+            && !cert_verification::is_system_verifiable(&host.cert_chain_path, &host.hostname)
+        {
+            return Err(format!(
+                "the certificate of the subscription host '{}' is not embedded in the exported \
+                 config and is not verifiable by system CAs",
+                host.hostname
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn subscription_url_hostname(url: &str) -> Option<&str> {
+    let rest = url.strip_prefix("https://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    if let Some(host) = host_port.strip_prefix('[') {
+        host.split(']').next()
+    } else {
+        Some(host_port.rsplit_once(':').map_or(host_port, |(h, _)| h))
+    }
 }
 
 /// Validate a `--tls-profile` value.
@@ -151,25 +187,27 @@ pub fn build(
     name: Option<String>,
     dns_upstreams: Vec<String>,
     subscription_url: Option<String>,
-) -> ClientConfig {
+) -> Result<ClientConfig, String> {
     let user = username
         .iter()
         .find(|x| x.username == *client)
-        .expect("There is no user config for specified username");
+        .ok_or_else(|| format!("no user config for username '{client}'"))?;
 
-    let host = hostsettings
-        .main_hosts
-        .first()
-        .expect("Can't find main host inside hosts config");
+    let host = subscription_url
+        .as_deref()
+        .and_then(subscription_url_hostname)
+        .and_then(|name| hostsettings.main_hosts.iter().find(|h| h.hostname == name))
+        .or_else(|| hostsettings.main_hosts.first())
+        .ok_or_else(|| "no main host in TLS hosts config".to_string())?;
 
-    let certificate =
-        std::fs::read_to_string(&host.cert_chain_path).expect("Failed to load certificate");
+    let certificate = std::fs::read_to_string(&host.cert_chain_path)
+        .map_err(|e| format!("failed to load certificate '{}': {e}", host.cert_chain_path))?;
 
     // Check if certificate is system-verifiable
     let cert_is_system_verifiable =
         cert_verification::is_system_verifiable(&host.cert_chain_path, &host.hostname);
 
-    ClientConfig {
+    Ok(ClientConfig {
         hostname: host.hostname.clone(),
         addresses,
         custom_sni: custom_sni.unwrap_or_default(),
@@ -187,7 +225,7 @@ pub fn build(
         name: name.unwrap_or_default(),
         dns_upstreams,
         subscription_url,
-    }
+    })
 }
 
 #[cfg_attr(feature = "rt_doc", derive(Getter, RuntimeDoc))]
@@ -828,14 +866,15 @@ omxU7kknZApM\n\
     #[test]
     fn validate_subscription_url_host_accepts_no_subscription_hosts() {
         let hosts = hosts_with(&["vpn.example.com"], &[]);
-        assert!(validate_subscription_url_host(&hosts).is_ok());
+        assert!(validate_subscription_url_host(&hosts, None).is_ok());
+        assert!(validate_subscription_url_host(&hosts, Some("vpn.example.com")).is_ok());
     }
 
     #[test]
     fn validate_subscription_url_host_rejects_unverifiable_certificate() {
         // The test certificate is self-signed, so it is not system-verifiable.
         let hosts = hosts_with(&["vpn.example.com"], &["sub.example.com"]);
-        let err = validate_subscription_url_host(&hosts).unwrap_err();
+        let err = validate_subscription_url_host(&hosts, Some("vpn.example.com")).unwrap_err();
         assert!(err.contains("sub.example.com"));
     }
 }

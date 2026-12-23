@@ -8,6 +8,9 @@ use std::io::ErrorKind;
 
 const INITIAL_RESPONSE_HEADERS_BUFFER_SIZE: usize = 32;
 const MAX_RESPONSE_HEADERS_NUM: usize = 128;
+const MAX_RESPONSE_HEADERS_SIZE: usize = 64 * 1024;
+const MAX_CHUNK_SIZE_LINE: usize = 1024;
+const MAX_TRAILER_SIZE: usize = 64 * 1024;
 const ENCODED_CHUNK_SUFFIX: &str = "\r\n";
 
 /// Wrap the `stream` with a non-CONNECT request into a wrapper which forwards the request
@@ -487,6 +490,12 @@ impl ForwardedStreamSink {
                 (chunk_size, data.split_off(pos))
             }
             Ok(httparse::Status::Partial) => {
+                if data.len() > MAX_CHUNK_SIZE_LINE {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        "encoded chunk size line is too long",
+                    ));
+                }
                 state.buffer = BytesMut::from(data.as_ref());
                 return Ok(Bytes::new());
             }
@@ -562,6 +571,35 @@ impl ForwardedStreamSink {
             _ => unreachable!(),
         };
 
+        if state.terminating_chunk {
+            if !state.buffer.is_empty() {
+                state.buffer.extend_from_slice(&data);
+                data = std::mem::take(&mut state.buffer).freeze();
+            }
+            if data.starts_with(b"\r\n") {
+                state.sink.eof()?;
+                return Ok(Bytes::new());
+            }
+            if let Some(end) = data
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .map(|pos| pos + 4)
+            {
+                state.sink.eof()?;
+                let _ = data.split_to(end);
+                return Ok(Bytes::new());
+            }
+            if data.len() > MAX_TRAILER_SIZE {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "encoded chunk trailer section is too large",
+                ));
+            }
+            state.buffer = BytesMut::from(data.as_ref());
+            self.state = SinkState::WaitingChunkSuffix(state);
+            return Ok(Bytes::new());
+        }
+
         let suffix = if state.buffer.is_empty() {
             data.split_to(std::cmp::min(data.len(), ENCODED_CHUNK_SUFFIX.len()))
         } else {
@@ -578,17 +616,6 @@ impl ForwardedStreamSink {
         if suffix.len() < ENCODED_CHUNK_SUFFIX.len() {
             state.buffer = BytesMut::from(suffix.as_ref());
             self.state = SinkState::WaitingChunkSuffix(state);
-        } else if state.terminating_chunk {
-            if !data.is_empty() {
-                log_id!(
-                    debug,
-                    self.id,
-                    "Dropping non-processed {} bytes coming after terminating encoded chunk",
-                    data.len()
-                );
-            }
-            data = Bytes::new();
-            state.sink.eof()?;
         } else {
             self.state = SinkState::WaitingChunkPrefix(SinkWaitingChunkPrefix {
                 buffer: Default::default(),
@@ -624,6 +651,12 @@ impl SinkWaitingResponse {
                     return Ok((Some(self.convert_response(response)?), data.split_off(pos)));
                 }
                 Ok(httparse::Status::Partial) => {
+                    if data.len() > MAX_RESPONSE_HEADERS_SIZE {
+                        return Err(io::Error::new(
+                            ErrorKind::InvalidData,
+                            "response headers are too large",
+                        ));
+                    }
                     self.headers_buffer = BytesMut::from(data.as_ref());
                     return Ok((None, Bytes::new()));
                 }

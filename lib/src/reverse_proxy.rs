@@ -1,11 +1,10 @@
 use crate::forwarder::TcpConnector;
 use crate::http_codec::HttpCodec;
 use crate::net_utils::TcpDestination;
-use crate::pipe::DuplexPipe;
 use crate::tcp_forwarder::TcpForwarder;
 use crate::tls_demultiplexer::Protocol;
 use crate::{core, forwarder, http1_codec, http_codec, log_id, log_utils, pipe, tunnel};
-use bytes::{Buf, BufMut, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use std::io;
 use std::io::ErrorKind;
 use std::net::Ipv4Addr;
@@ -21,6 +20,14 @@ const MAX_TRAILER_SECTION_SIZE: usize = 64 * 1024;
 #[derive(Default)]
 struct SessionManager {
     active_streams_num: AtomicUsize,
+}
+
+struct AbortTask(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 struct ActiveStreamGuard(Arc<SessionManager>);
@@ -149,6 +156,7 @@ pub(crate) async fn handle_stream(
         })?;
 
     let mut request_headers = request.clone_request();
+    let request_method = request_headers.method.clone();
     let original_version = request_headers.version;
     match protocol {
         Protocol::Http1 => (),
@@ -170,6 +178,41 @@ pub(crate) async fn handle_stream(
         http::HeaderValue::from_static(protocol.as_str()),
     );
 
+    let cl_count = request_headers
+        .headers
+        .get_all(http::header::CONTENT_LENGTH)
+        .iter()
+        .count();
+    if cl_count > 1 {
+        let _ = respond.send_bad_response(http::StatusCode::BAD_REQUEST, vec![]);
+        return Ok(());
+    }
+    let te_values: Vec<_> = request_headers
+        .headers
+        .get_all(http::header::TRANSFER_ENCODING)
+        .iter()
+        .collect();
+    let has_te = !te_values.is_empty();
+    if has_te
+        && (te_values.len() > 1
+            || !te_values[0]
+                .to_str()
+                .is_ok_and(|v| v.trim().eq_ignore_ascii_case("chunked"))
+            || cl_count > 0
+            || matches!(protocol, Protocol::Http2 | Protocol::Http3))
+    {
+        let _ = respond.send_bad_response(http::StatusCode::BAD_REQUEST, vec![]);
+        return Ok(());
+    }
+    let encode_chunked =
+        cl_count == 0 && !has_te && matches!(protocol, Protocol::Http2 | Protocol::Http3);
+    if encode_chunked {
+        request_headers.headers.insert(
+            http::header::TRANSFER_ENCODING,
+            http::HeaderValue::from_static("chunked"),
+        );
+    }
+
     let encoded = http1_codec::encode_request(&request_headers);
     log_id!(
         trace,
@@ -178,6 +221,72 @@ pub(crate) async fn handle_stream(
         request_headers
     );
     server_sink.write_all(encoded).await?;
+
+    // Forward the request body concurrently with reading the response. Without
+    // this, a POST/PUT whose body is expected by the origin (or a client still
+    // sending body after an early response) would deadlock or hang.
+    let body_log_id = log_id.clone();
+    let (body_keepalive_tx, body_keepalive_rx) = tokio::sync::oneshot::channel::<()>();
+    let body_task = tokio::spawn(async move {
+        let mut server_sink = server_sink;
+        let mut source = request.finalize();
+        loop {
+            match source.read().await {
+                Ok(pipe::Data::Chunk(chunk)) => {
+                    let original_len = chunk.len();
+                    if original_len == 0 {
+                        continue;
+                    }
+                    let data = if encode_chunked {
+                        let mut out = BytesMut::with_capacity(original_len + 20);
+                        out.put(format!("{:x}\r\n", original_len).as_bytes());
+                        out.put_slice(&chunk);
+                        out.put_slice(b"\r\n");
+                        out.freeze()
+                    } else {
+                        chunk
+                    };
+                    if let Err(e) = server_sink.write_all(data).await {
+                        log_id!(debug, body_log_id, "Failed to forward request body: {}", e);
+                        break;
+                    }
+                    if let Err(e) = source.consume(original_len) {
+                        log_id!(debug, body_log_id, "Failed to consume request body: {}", e);
+                        break;
+                    }
+                }
+                Ok(pipe::Data::Eof) => {
+                    if encode_chunked {
+                        if let Err(e) = server_sink
+                            .write_all(Bytes::from_static(b"0\r\n\r\n"))
+                            .await
+                        {
+                            log_id!(
+                                debug,
+                                body_log_id,
+                                "Failed to finish chunked request: {}",
+                                e
+                            );
+                        }
+                    }
+                    // The request is self-delimited (`Content-Length` or the
+                    // terminating chunk), so do not half-close the origin
+                    // connection here: some HTTP/1 servers treat EOF from the
+                    // client as an incomplete message while still responding.
+                    let _ = server_sink.flush().await;
+                    break;
+                }
+                Err(e) => {
+                    log_id!(debug, body_log_id, "Failed to read request body: {}", e);
+                    break;
+                }
+            }
+        }
+        // Keep the origin write half open while the response is being read.
+        let _ = body_keepalive_rx.await;
+    });
+    let _body_task = AbortTask(body_task);
+    let _body_keepalive = body_keepalive_tx;
 
     let mut buffer = BytesMut::new();
     let (response, chunk, is_chunked) = loop {
@@ -236,13 +345,13 @@ pub(crate) async fn handle_stream(
     // body, and 1xx/204/205/304 responses never have a body either. Do not wait for or
     // forward body bytes: `remaining` would never reach zero and the client would get no
     // headers at all (most visible over HTTP/3). See #173.
-    if http_codec::response_has_no_body(&request.request().method, Some(response.status.as_u16())) {
+    if http_codec::response_has_no_body(&request_method, Some(response.status.as_u16())) {
         log_id!(
             trace,
             log_id,
             "Bodyless response, sending headers only: status={}, method={}",
             response.status,
-            request.request().method
+            request_method
         );
         respond.send_response(response, true)?;
         return Ok(());
@@ -486,20 +595,34 @@ pub(crate) async fn handle_stream(
         return Ok(());
     }
 
-    let mut pipe = DuplexPipe::new(
-        (
-            pipe::SimplexDirection::Outgoing,
-            request.finalize(),
-            server_sink,
-        ),
-        (pipe::SimplexDirection::Incoming, server_source, client_sink),
-        |_, _| (),
-    );
+    let copy_result: io::Result<()> = async {
+        loop {
+            let data = match tokio::time::timeout(
+                context.settings.tcp_connections_timeout,
+                server_source.read(),
+            )
+            .await
+            {
+                Ok(result) => result?,
+                Err(_) => return Err(ErrorKind::TimedOut.into()),
+            };
+            match data {
+                pipe::Data::Chunk(chunk) => {
+                    let len = chunk.len();
+                    server_source.consume(len)?;
+                    client_sink.write_all(chunk).await?;
+                }
+                pipe::Data::Eof => {
+                    client_sink.flush().await?;
+                    client_sink.eof()?;
+                    break Ok(());
+                }
+            }
+        }
+    }
+    .await;
 
-    match pipe
-        .exchange(context.settings.tcp_connections_timeout)
-        .await
-    {
+    match copy_result {
         Ok(()) => Ok(()),
         // HTTP/2 (and sometimes HTTP/3) can surface graceful stream closure
         // as UnexpectedEof once the response has already been delivered.

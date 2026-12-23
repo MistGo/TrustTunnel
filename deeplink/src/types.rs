@@ -214,16 +214,77 @@ pub struct DeepLinkConfig {
     pub subscription_url: Option<String>,
 }
 
+/// Validate a `client_random_prefix` value in `prefix[/mask]` form.
+pub(crate) fn validate_client_random_prefix(value: &str) -> Result<()> {
+    if value.is_empty() {
+        return Ok(());
+    }
+    let (prefix, mask) = match value.split_once('/') {
+        Some((prefix, mask)) => (prefix, Some(mask)),
+        None => (value, None),
+    };
+    if prefix.is_empty() || !prefix.len().is_multiple_of(2) || prefix.len() > 64 {
+        return Err(DeepLinkError::InvalidAddress(
+            "client_random_prefix must be 1..=32 bytes of hex".to_string(),
+        ));
+    }
+    hex::decode(prefix).map_err(|e| {
+        DeepLinkError::InvalidAddress(format!("client_random_prefix must be valid hex: {}", e))
+    })?;
+    if let Some(mask) = mask {
+        if mask.is_empty() || mask.len() != prefix.len() {
+            return Err(DeepLinkError::InvalidAddress(
+                "client_random_prefix mask must be valid hex of the same length as the prefix"
+                    .to_string(),
+            ));
+        }
+        hex::decode(mask).map_err(|e| {
+            DeepLinkError::InvalidAddress(format!(
+                "client_random_prefix mask must be valid hex: {}",
+                e
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+/// Validate a `client_random_auth_key` hex value.
+pub(crate) fn validate_client_random_auth_key(value: &str) -> Result<()> {
+    if value.is_empty() {
+        return Ok(());
+    }
+    if !value.len().is_multiple_of(2) || value.len() > 128 {
+        return Err(DeepLinkError::InvalidAddress(
+            "client_random_auth_key must be valid even-length hex".to_string(),
+        ));
+    }
+    hex::decode(value).map_err(|e| {
+        DeepLinkError::InvalidAddress(format!("client_random_auth_key must be valid hex: {}", e))
+    })?;
+    Ok(())
+}
+
 impl DeepLinkConfig {
     /// Create a new builder for constructing a DeepLinkConfig.
     pub fn builder() -> DeepLinkConfigBuilder {
         DeepLinkConfigBuilder::default()
     }
 
+    fn validate_client_random_fields(&self) -> Result<()> {
+        if let Some(ref prefix) = self.client_random_prefix {
+            validate_client_random_prefix(prefix)?;
+        }
+        if let Some(ref auth_key) = self.client_random_auth_key {
+            validate_client_random_auth_key(auth_key)?;
+        }
+        Ok(())
+    }
+
     /// Validate that required fields are present and the subscription URL
     /// uses HTTPS. When `subscription_url` is present, the static connection
     /// parameters are optional fallback; otherwise they are all required.
     pub fn validate(&self) -> Result<()> {
+        self.validate_client_random_fields()?;
         if let Some(ref url) = self.subscription_url {
             if !url.starts_with("https://") {
                 return Err(DeepLinkError::InvalidSubscriptionUrl(url.clone()));
@@ -364,28 +425,11 @@ impl DeepLinkConfigBuilder {
     }
 
     pub fn build(self) -> Result<DeepLinkConfig> {
-        // Validate client_random_prefix is valid hex if provided
         if let Some(ref prefix) = self.client_random_prefix {
-            if !prefix.is_empty() {
-                hex::decode(prefix).map_err(|e| {
-                    DeepLinkError::InvalidAddress(format!(
-                        "client_random_prefix must be valid hex: {}",
-                        e
-                    ))
-                })?;
-            }
+            validate_client_random_prefix(prefix)?;
         }
-
-        // Validate client_random_auth_key is valid hex if provided
         if let Some(ref auth_key) = self.client_random_auth_key {
-            if !auth_key.is_empty() {
-                hex::decode(auth_key).map_err(|e| {
-                    DeepLinkError::InvalidAddress(format!(
-                        "client_random_auth_key must be valid hex: {}",
-                        e
-                    ))
-                })?;
-            }
+            validate_client_random_auth_key(auth_key)?;
         }
 
         let config = DeepLinkConfig {
@@ -414,6 +458,16 @@ impl DeepLinkConfigBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn client_random_prefix_allows_matching_mask() {
+        validate_client_random_prefix("aabb/ff00").unwrap();
+        assert!(validate_client_random_prefix("aabb/ff").is_err());
+        assert!(validate_client_random_prefix("/ff").is_err());
+        assert!(validate_client_random_prefix("aabb/").is_err());
+        assert!(validate_client_random_auth_key("aabb").is_ok());
+        assert!(validate_client_random_auth_key("aab").is_err());
+    }
 
     #[test]
     fn test_tlv_tag_conversions() {

@@ -1,5 +1,5 @@
 use crate::authentication::Status;
-use crate::connection_limiter::ConnectionGuard;
+use crate::connection_limiter::{ConnectionGuard, ConnectionLimiter};
 use crate::downstream::{
     Downstream, PendingDatagramMultiplexerRequest, PendingDemultiplexedRequest,
     PendingTcpConnectRequest,
@@ -16,6 +16,9 @@ use std::io;
 use std::io::ErrorKind;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct ActiveRequestGuard {
     active_requests: Arc<AtomicUsize>,
@@ -81,6 +84,9 @@ pub(crate) struct Tunnel {
     forwarder: Arc<Mutex<Box<dyn Forwarder>>>,
     authentication_policy: AuthenticationPolicy<'static>,
     authenticated_username: Option<String>,
+    /// Snapshots of the reloadable state taken when the tunnel was created.
+    authenticator: Option<Arc<dyn authentication::Authenticator>>,
+    connection_limiter: Option<Arc<ConnectionLimiter>>,
     /// Holds the connection slot acquired for this tunnel.
     /// Set at construction time for SNI-authenticated connections,
     /// or lazily on the first authenticated request for proxy-basic connections.
@@ -114,22 +120,21 @@ impl Display for ConnectionError {
 }
 
 impl Tunnel {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         context: Arc<core::Context>,
         downstream: Box<dyn Downstream>,
         forwarder: Box<dyn Forwarder>,
         authentication_policy: AuthenticationPolicy<'static>,
         connection_guard: Option<ConnectionGuard>,
+        authenticator: Option<Arc<dyn authentication::Authenticator>>,
+        connection_limiter: Option<Arc<ConnectionLimiter>>,
         id: log_utils::IdChain<u64>,
     ) -> Self {
         let authenticated_username = match &authentication_policy {
-            AuthenticationPolicy::Authenticated(source) => context
-                .live
-                .read()
-                .unwrap()
-                .authenticator
-                .as_ref()
-                .and_then(|authenticator| authenticator.username(source)),
+            AuthenticationPolicy::Authenticated(source) => {
+                authenticator.as_ref().and_then(|x| x.username(source))
+            }
             AuthenticationPolicy::Default => None,
         };
         Self {
@@ -138,6 +143,8 @@ impl Tunnel {
             forwarder: Arc::new(Mutex::new(forwarder)),
             authentication_policy,
             authenticated_username,
+            authenticator,
+            connection_limiter,
             connection_guard,
             id,
         }
@@ -151,7 +158,18 @@ impl Tunnel {
         tokio::select! {
             x = shutdown_notification.wait() => {
                 match x {
-                    Ok(_) => self.downstream.graceful_shutdown().await,
+                    Ok(_) => match tokio::time::timeout(
+                        GRACEFUL_SHUTDOWN_TIMEOUT,
+                        self.downstream.graceful_shutdown(),
+                    )
+                    .await
+                    {
+                        Ok(result) => result,
+                        Err(_) => {
+                            log_id!(debug, self.id, "Graceful shutdown timed out");
+                            Ok(())
+                        }
+                    },
                     Err(e) => Err(io::Error::other(format!("{}", e))),
                 }
             }
@@ -224,6 +242,8 @@ impl Tunnel {
             let tls_domain = self.downstream.tls_domain().to_string();
             let authentication_policy = self.authentication_policy.clone();
             let log_id = self.id.clone();
+            let authenticator = self.authenticator.clone();
+            let connection_limiter = self.connection_limiter.clone();
             let protocol = self.downstream.protocol();
             let username = if context.metrics.per_client() {
                 self.resolve_username(request.as_ref())
@@ -249,10 +269,6 @@ impl Tunnel {
             // sent at least one request, not to idle connections. This is done before spawning
             // so the guard lifetime matches the tunnel, not an individual request task.
             if self.connection_guard.is_none() {
-                let (authenticator, connection_limiter) = {
-                    let live = self.context.live.read().unwrap();
-                    (live.authenticator.clone(), live.connection_limiter.clone())
-                };
                 if let Some(limiter) = connection_limiter.as_ref() {
                     let auth_info = request
                         .auth_info()
@@ -314,7 +330,7 @@ impl Tunnel {
                 let forwarder_auth = match (
                     auth_info_result.as_ref().cloned(),
                     authentication_policy,
-                    context.live.read().unwrap().authenticator.clone(),
+                    authenticator,
                 ) {
                     (Ok(Some(source)), _, Some(authenticator)) => {
                         match authenticator.authenticate(&source, &log_id) {
@@ -701,11 +717,15 @@ mod tests {
         ));
 
         let credentials = BASE64_ENGINE.encode("alice:secret");
+        let authenticator: Option<Arc<dyn authentication::Authenticator>> =
+            context.live.read().unwrap().authenticator.clone();
         let tunnel = Tunnel::new(
             context.clone(),
             Box::new(DummyDownstream),
             Box::new(DirectForwarder::new(context.clone())),
             AuthenticationPolicy::Authenticated(authentication::Source::Sni(credentials.into())),
+            None,
+            authenticator,
             None,
             log_utils::IdChain::empty(),
         );

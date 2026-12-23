@@ -13,7 +13,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
 use std::io::ErrorKind;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::UdpSocket;
@@ -49,6 +49,8 @@ pub(crate) struct QuicMultiplexer {
     closest_deadline: Option<Instant>,
     tls_demux: Arc<std::sync::RwLock<TlsDemux>>,
     retry_token_key: [u8; RETRY_TOKEN_KEY_SIZE],
+    /// Set when a socket message queue was too full to deliver `RefreshDeadline`.
+    deadline_refresh_needed: Arc<AtomicBool>,
     id: log_utils::IdChain<u64>,
     next_socket_id: Arc<AtomicU64>,
 }
@@ -76,6 +78,7 @@ pub(crate) struct QuicSocket {
     write_finished: std::sync::Mutex<HashSet<u64>>,
     /// Highest request stream ID seen on this connection, used for GOAWAY.
     highest_request_stream_id: AtomicU64,
+    deadline_refresh_needed: Arc<AtomicBool>,
     id: log_utils::IdChain<u64>,
     tls_connection_meta: tls_demultiplexer::ConnectionMeta,
     /// TLS client_random extracted from QUIC handshake
@@ -172,6 +175,7 @@ impl QuicMultiplexer {
             retry_token_key: ring::rand::generate(&ring::rand::SystemRandom::new())
                 .unwrap()
                 .expose(),
+            deadline_refresh_needed: Default::default(),
             id: log_utils::IdChain::from(log_utils::IdItem::new(MUX_ID_FMT, 0)),
             next_socket_id,
         })
@@ -224,6 +228,9 @@ impl QuicMultiplexer {
             }
 
             self.process_pending_socket_messages()?;
+            if self.deadline_refresh_needed.swap(false, Ordering::AcqRel) {
+                self.refresh_all_deadlines();
+            }
             self.remove_closed_connections();
         }
     }
@@ -528,19 +535,26 @@ impl QuicMultiplexer {
             .unwrap_or("")
             .to_string();
 
-        if !sni.is_empty() {
-            if let Ok(meta) = self.tls_demux.read().unwrap().select(
-                std::iter::once(tls_demultiplexer::Protocol::Http3.as_alpn().as_bytes()),
-                sni,
-            ) {
-                conn.tls_connection_meta = meta;
+        if sni.is_empty() {
+            return Err((
+                io::Error::new(
+                    ErrorKind::InvalidData,
+                    "QUIC connection has no SNI".to_string(),
+                ),
+                quic_conn,
+            ));
+        }
+        match self.tls_demux.read().unwrap().select(
+            std::iter::once(tls_demultiplexer::Protocol::Http3.as_alpn().as_bytes()),
+            sni,
+        ) {
+            Ok(meta) => conn.tls_connection_meta = meta,
+            Err(e) => {
+                return Err((
+                    io::Error::new(ErrorKind::InvalidData, format!("QUIC SNI rejected: {e}")),
+                    quic_conn,
+                ));
             }
-        } else {
-            log_id!(
-                debug,
-                self.id,
-                "SNI is empty in finalize_established_connection, using bootstrap meta"
-            );
         }
 
         let h3_conn = {
@@ -591,6 +605,7 @@ impl QuicMultiplexer {
             pending_fin_streams: Default::default(),
             write_finished: Default::default(),
             highest_request_stream_id: Default::default(),
+            deadline_refresh_needed: self.deadline_refresh_needed.clone(),
             id: self.id.extended(log_utils::IdItem::new(
                 SOCKET_ID_FMT,
                 self.next_socket_id.fetch_add(1, Ordering::Relaxed),
@@ -757,6 +772,25 @@ impl QuicMultiplexer {
                 Ok(())
             }
         }
+    }
+
+    fn refresh_all_deadlines(&mut self) {
+        let ids: Vec<_> = self.connections.keys().cloned().collect();
+        for conn_id in ids {
+            let quic_conn = match self.connections.get(&conn_id) {
+                Some(Connection::Handshake(c)) => c.quic_conn.clone(),
+                Some(Connection::Established(c)) => c.quic_conn.clone(),
+                None => continue,
+            };
+            let timeout = quic_conn.lock().unwrap().timeout();
+            match timeout {
+                Some(timeout) => self.update_connection_deadline(conn_id, timeout),
+                None => {
+                    self.deadlines.remove(&conn_id);
+                }
+            }
+        }
+        self.closest_deadline = self.deadlines.values().min().copied();
     }
 
     fn process_pending_socket_messages(&mut self) -> io::Result<()> {
@@ -962,6 +996,12 @@ impl QuicSocket {
         self.write_finished.lock().unwrap().insert(stream_id);
     }
 
+    /// Drop the finished-write marker once the HTTP/3 codec has removed the
+    /// stream, so long-lived connections do not accumulate retired stream IDs.
+    pub fn forget_stream(&self, stream_id: u64) {
+        self.write_finished.lock().unwrap().remove(&stream_id);
+    }
+
     pub fn shutdown_stream(&self, stream_id: u64, direction: quiche::Shutdown) {
         match direction {
             // `stream_shutdown(Write)` is dropping still unsent data
@@ -1149,12 +1189,18 @@ impl QuicSocket {
             let r = flush_pending_data(&mut quic_conn, &self.udp_socket, &self.id);
             (r, quic_conn.source_id().into_owned())
         };
-        // Notify the multiplexer that the loss-detection timer may have changed
-        let _ = self
+        // Notify the multiplexer that the loss-detection timer may have changed.
+        // If the queue is full, remember the refresh and let the multiplexer
+        // recompute deadlines after draining messages instead of losing it.
+        if self
             .mux_tx
             .lock()
             .unwrap()
-            .try_send(SocketMessage::RefreshDeadline(conn_id));
+            .try_send(SocketMessage::RefreshDeadline(conn_id))
+            .is_err()
+        {
+            self.deadline_refresh_needed.store(true, Ordering::Release);
+        }
         result
     }
 

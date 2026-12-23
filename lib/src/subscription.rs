@@ -69,24 +69,48 @@ impl Default for SubscriptionSettings {
     }
 }
 
+fn parse_address(address: &str) -> Option<(String, u16)> {
+    if let Ok(addr) = address.parse::<std::net::SocketAddr>() {
+        return (addr.port() != 0).then(|| (addr.ip().to_string(), addr.port()));
+    }
+    let (host, port) = address.rsplit_once(':')?;
+    if host.is_empty() || host.contains([':', '[', ']']) || host.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let port = port.parse::<u16>().ok().filter(|port| *port != 0)?;
+    Some((host.to_string(), port))
+}
+
+/// Check whether the currently loaded rules contain an allow rule for the key.
+pub(crate) fn auth_key_allowed(engine: &crate::rules::RulesEngine, auth_key: &str) -> bool {
+    engine.config().rule.iter().any(|rule| {
+        rule.action == crate::rules::RuleAction::Allow
+            && rule
+                .client_random_auth_key
+                .as_deref()
+                .is_some_and(|key| key.eq_ignore_ascii_case(auth_key))
+    })
+}
+
 /// Validate the fields that do not depend on TLS hosts.
 pub(crate) fn validate(
     sub: &SubscriptionSettings,
     settings: &Settings,
 ) -> Result<(), ValidationError> {
     let path = sub.path.as_str();
-    if path.is_empty() || !path.starts_with('/') || path == "/" {
+    if path.is_empty()
+        || !path.starts_with('/')
+        || path == "/"
+        || path.contains(['?', '#'])
+        || path.chars().any(char::is_whitespace)
+    {
         return Err(ValidationError::InvalidPath(format!(
             "subscription path: {path}"
         )));
     }
 
     let address = sub.address.as_deref().unwrap_or("");
-    let has_valid_port = address
-        .rsplit_once(':')
-        .and_then(|(_, port)| port.parse::<u16>().ok())
-        .is_some_and(|port| port != 0);
-    if !has_valid_port {
+    if parse_address(address).is_none() {
         return Err(ValidationError::Subscription(format!(
             "subscription address is not a valid host:port: {address}"
         )));
@@ -98,14 +122,16 @@ pub(crate) fn validate(
         .filter(|s| !s.is_empty())
     {
         let (prefix_part, mask_part) = prefix.split_once('/').unwrap_or((prefix, ""));
-        if hex::decode(prefix_part).is_err() {
+        if !crate::rules::is_valid_hex(prefix_part) || prefix_part.len() > 64 {
             return Err(ValidationError::Subscription(format!(
                 "subscription client_random_prefix is not valid hex: {prefix}"
             )));
         }
-        if !mask_part.is_empty() && hex::decode(mask_part).is_err() {
+        if !mask_part.is_empty()
+            && (!crate::rules::is_valid_hex(mask_part) || mask_part.len() != prefix_part.len())
+        {
             return Err(ValidationError::Subscription(format!(
-                "subscription client_random_prefix mask is not valid hex: {prefix}"
+                "subscription client_random_prefix mask is not valid hex of matching length: {prefix}"
             )));
         }
     }
@@ -131,30 +157,34 @@ pub(crate) fn validate(
                 "subscription client_random_auth_key is not valid hex".to_string(),
             ));
         }
-        if let Some(rules_engine) = &settings.rules_engine {
-            let matching_rule = rules_engine.config().rule.iter().find(|r| {
-                r.client_random_auth_key
-                    .as_ref()
-                    .map(|s| s.to_lowercase())
-                    .as_deref()
-                    == Some(auth_key.to_lowercase().as_str())
-            });
-            match matching_rule {
-                None => {
-                    return Err(ValidationError::Subscription(
-                        "no rule found in rules.toml with matching client_random_auth_key; \
-                         add the rule first or unset subscription client_random_auth_key"
-                            .to_string(),
-                    ));
-                }
-                Some(rule) if rule.action == crate::rules::RuleAction::Deny => {
-                    return Err(ValidationError::Subscription(
-                        "matched rule in rules.toml for client_random_auth_key has action 'deny'"
-                            .to_string(),
-                    ));
-                }
-                Some(_) => {}
+        let Some(rules_engine) = &settings.rules_engine else {
+            return Err(ValidationError::Subscription(
+                "subscription client_random_auth_key requires a rules file with a matching allow rule"
+                    .to_string(),
+            ));
+        };
+        let matching_rule = rules_engine.config().rule.iter().find(|r| {
+            r.client_random_auth_key
+                .as_ref()
+                .map(|s| s.to_lowercase())
+                .as_deref()
+                == Some(auth_key.to_lowercase().as_str())
+        });
+        match matching_rule {
+            None => {
+                return Err(ValidationError::Subscription(
+                    "no rule found in rules.toml with matching client_random_auth_key; \
+                     add the rule first or unset subscription client_random_auth_key"
+                        .to_string(),
+                ));
             }
+            Some(rule) if rule.action == crate::rules::RuleAction::Deny => {
+                return Err(ValidationError::Subscription(
+                    "matched rule in rules.toml for client_random_auth_key has action 'deny'"
+                        .to_string(),
+                ));
+            }
+            Some(_) => {}
         }
     }
 

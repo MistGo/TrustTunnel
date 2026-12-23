@@ -180,14 +180,15 @@ impl Rule {
                     if let (Ok(prefix_bytes), Ok(mask_bytes)) =
                         (hex::decode(prefix_part), hex::decode(mask_part))
                     {
+                        if mask_bytes.is_empty()
+                            || mask_bytes.len() != prefix_bytes.len()
+                            || prefix_bytes.len() > client_random_data.len()
+                        {
+                            return false;
+                        }
                         // Apply mask: client_random & mask == prefix & mask
-                        let mask_len = mask_bytes
-                            .len()
-                            .min(prefix_bytes.len())
-                            .min(client_random_data.len());
-                        let mut masked_match = mask_len > 0;
-
-                        for i in 0..mask_len {
+                        let mut masked_match = true;
+                        for i in 0..mask_bytes.len() {
                             if (client_random_data[i] & mask_bytes[i])
                                 != (prefix_bytes[i] & mask_bytes[i])
                             {

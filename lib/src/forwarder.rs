@@ -29,7 +29,7 @@ pub(crate) struct IcmpDatagram {
     pub message: icmp_utils::Message,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct TcpConnectionMeta {
     /// Address of a VPN client made the connection request
     pub client_address: IpAddr,
@@ -44,7 +44,7 @@ pub(crate) struct TcpConnectionMeta {
     pub user_agent: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct UdpMultiplexerMeta {
     /// An address of the VPN client establishing the UDP tunnel
     pub client_address: IpAddr,
@@ -54,6 +54,35 @@ pub(crate) struct UdpMultiplexerMeta {
     pub tls_domain: String,
     /// May contain a platform name of the VPN client
     pub user_agent: Option<String>,
+}
+
+impl Debug for TcpConnectionMeta {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TcpConnectionMeta")
+            .field("client_address", &self.client_address)
+            .field("destination", &self.destination)
+            .field("auth", &self.auth)
+            .field(
+                "tls_domain",
+                &crate::net_utils::scrub_sni(self.tls_domain.clone()),
+            )
+            .field("user_agent", &self.user_agent)
+            .finish()
+    }
+}
+
+impl Debug for UdpMultiplexerMeta {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UdpMultiplexerMeta")
+            .field("client_address", &self.client_address)
+            .field("auth", &self.auth)
+            .field(
+                "tls_domain",
+                &crate::net_utils::scrub_sni(self.tls_domain.clone()),
+            )
+            .field("user_agent", &self.user_agent)
+            .finish()
+    }
 }
 
 /// An abstract interface for a TCP connector implementation

@@ -1863,10 +1863,13 @@ fn parse_rules_content(content: &str) -> Result<rules::RulesEngine, String> {
         .parse()
         .map_err(|e| format!("Couldn't parse the rules file: {e}"))?;
 
-    let Some(rules_array) = rules_doc.get("rule").and_then(Item::as_array_of_tables) else {
+    let Some(rule_item) = rules_doc.get("rule") else {
         return Ok(rules::RulesEngine::from_config(rules::RulesConfig {
             rule: vec![],
         }));
+    };
+    let Some(rules_array) = rule_item.as_array_of_tables() else {
+        return Err("'rule' must be an array of tables".to_string());
     };
 
     let mut parsed = Vec::with_capacity(rules_array.len());

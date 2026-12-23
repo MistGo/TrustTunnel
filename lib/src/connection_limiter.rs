@@ -3,6 +3,7 @@ use crate::tls_demultiplexer::Protocol;
 use base64::engine::general_purpose::STANDARD as BASE64_ENGINE;
 use base64::Engine;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 struct ClientEntry {
@@ -10,6 +11,9 @@ struct ClientEntry {
     max_http3: Option<u32>,
     http2_count: u32,
     http3_count: u32,
+    /// Distinguishes a re-added client with the same credentials from the
+    /// generation whose guards were acquired earlier.
+    generation: u64,
 }
 
 /// Tracks active connections per client credentials and enforces per-client limits.
@@ -17,6 +21,7 @@ pub(crate) struct ConnectionLimiter {
     clients: Mutex<HashMap<String, ClientEntry>>,
     default_max_http2: Option<u32>,
     default_max_http3: Option<u32>,
+    next_generation: AtomicU64,
 }
 
 /// RAII guard that decrements the connection count when dropped.
@@ -24,11 +29,13 @@ pub(crate) struct ConnectionGuard {
     limiter: Arc<ConnectionLimiter>,
     creds: String,
     protocol: Protocol,
+    generation: u64,
 }
 
 impl Drop for ConnectionGuard {
     fn drop(&mut self) {
-        self.limiter.release(&self.creds, self.protocol);
+        self.limiter
+            .release(&self.creds, self.protocol, self.generation);
     }
 }
 
@@ -43,27 +50,14 @@ impl ConnectionLimiter {
         default_max_http2: Option<u32>,
         default_max_http3: Option<u32>,
     ) -> Self {
-        let map = clients
-            .iter()
-            .map(|c| {
-                let key = BASE64_ENGINE.encode(format!("{}:{}", c.username, c.password));
-                (
-                    key,
-                    ClientEntry {
-                        max_http2: c.max_http2_conns,
-                        max_http3: c.max_http3_conns,
-                        http2_count: 0,
-                        http3_count: 0,
-                    },
-                )
-            })
-            .collect();
-
-        Self {
-            clients: Mutex::new(map),
+        let limiter = Self {
+            clients: Mutex::new(HashMap::new()),
             default_max_http2,
             default_max_http3,
-        }
+            next_generation: AtomicU64::new(1),
+        };
+        limiter.update_clients(clients);
+        limiter
     }
 
     /// Apply a new client list without dropping the counters of clients that
@@ -71,13 +65,18 @@ impl ConnectionLimiter {
     /// guards keep working because releasing a missing entry is a no-op.
     pub fn update_clients(&self, clients: &[Client]) {
         let mut map = self.clients.lock().unwrap();
-        let mut next = HashMap::with_capacity(clients.len());
+        let mut next: HashMap<String, ClientEntry> = HashMap::with_capacity(clients.len());
         for client in clients {
             let key = BASE64_ENGINE.encode(format!("{}:{}", client.username, client.password));
-            let (http2_count, http3_count) = map
-                .remove(&key)
-                .map(|entry| (entry.http2_count, entry.http3_count))
-                .unwrap_or((0, 0));
+            if let Some(existing) = next.get_mut(&key) {
+                existing.max_http2 = client.max_http2_conns;
+                existing.max_http3 = client.max_http3_conns;
+                continue;
+            }
+            let (http2_count, http3_count, generation) = match map.remove(&key) {
+                Some(entry) => (entry.http2_count, entry.http3_count, entry.generation),
+                None => (0, 0, self.next_generation.fetch_add(1, Ordering::Relaxed)),
+            };
             next.insert(
                 key,
                 ClientEntry {
@@ -85,6 +84,7 @@ impl ConnectionLimiter {
                     max_http3: client.max_http3_conns,
                     http2_count,
                     http3_count,
+                    generation,
                 },
             );
         }
@@ -104,6 +104,7 @@ impl ConnectionLimiter {
         let mut clients = self.clients.lock().unwrap();
 
         let entry = clients.get_mut(creds)?;
+        let generation = entry.generation;
 
         let (current, limit) = match protocol {
             Protocol::Http1 | Protocol::Http2 => {
@@ -127,12 +128,16 @@ impl ConnectionLimiter {
             limiter: self.clone(),
             creds: creds.to_owned(),
             protocol,
+            generation,
         })
     }
 
-    fn release(&self, creds: &str, protocol: Protocol) {
+    fn release(&self, creds: &str, protocol: Protocol, generation: u64) {
         let mut clients = self.clients.lock().unwrap();
         if let Some(entry) = clients.get_mut(creds) {
+            if entry.generation != generation {
+                return;
+            }
             match protocol {
                 Protocol::Http1 | Protocol::Http2 => {
                     entry.http2_count = entry.http2_count.saturating_sub(1);
@@ -331,5 +336,29 @@ mod tests {
 
         drop(guard);
         drop(second);
+    }
+
+    #[test]
+    fn stale_guard_does_not_release_re_added_client_slot() {
+        let limiter = Arc::new(ConnectionLimiter::new(
+            &[make_client_with_limits("u", "p", Some(1), None)],
+            None,
+            None,
+        ));
+        let key = creds("u", "p");
+        let old_guard = limiter.try_acquire(&key, Protocol::Http2).unwrap();
+
+        // Remove and re-add the same credentials, then fill the new slot.
+        limiter.update_clients(&[make_client("other", "x")]);
+        limiter.update_clients(&[make_client_with_limits("u", "p", Some(1), None)]);
+        let new_guard = limiter.try_acquire(&key, Protocol::Http2).unwrap();
+        assert!(limiter.try_acquire(&key, Protocol::Http2).is_none());
+
+        // Dropping the old guard from the previous generation must not free
+        // the slot occupied by the new client.
+        drop(old_guard);
+        assert!(limiter.try_acquire(&key, Protocol::Http2).is_none());
+        drop(new_guard);
+        assert!(limiter.try_acquire(&key, Protocol::Http2).is_some());
     }
 }

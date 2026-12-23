@@ -160,8 +160,12 @@ pub(crate) fn bind_to_interface(
     family: libc::c_int,
     name: &str,
 ) -> io::Result<()> {
+    use std::ffi::CString;
+
+    let c_name = CString::new(name)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid interface name"))?;
     unsafe {
-        let idx = libc::if_nametoindex(name.as_ptr() as *const libc::c_char);
+        let idx = libc::if_nametoindex(c_name.as_ptr());
         if idx == 0 {
             return Err(io::Error::last_os_error());
         }

@@ -71,13 +71,25 @@ run_setup_wizard_noninteractive() {
     trusttunnel_endpoint --setup-wizard "${args[@]}"
 }
 
+any_config_exists() {
+    [ -f "credentials.toml" ] || [ -f "vpn.toml" ] || [ -f "hosts.toml" ]
+}
+
 main() {
     if ! verify_configs; then
         if [ -t 0 ]; then
             echo "Missing configuration file(s). Launching setup wizard in interactive mode"
             trusttunnel_endpoint --setup-wizard
         else
+            if any_config_exists; then
+                echo "Error: incomplete configuration: some of vpn.toml, hosts.toml, credentials.toml are missing. Refusing to overwrite existing files in non-interactive mode." >&2
+                exit 1
+            fi
             run_setup_wizard_noninteractive
+        fi
+        if ! verify_configs; then
+            echo "Error: configuration files are still missing after setup wizard" >&2
+            exit 1
         fi
     fi
 

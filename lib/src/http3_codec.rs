@@ -158,6 +158,7 @@ impl Http3Codec {
         if remove {
             self.streams.remove(&stream_id);
             self.pending_closes.remove(&stream_id);
+            self.socket.forget_stream(stream_id);
         }
 
         Ok(())
@@ -193,6 +194,7 @@ impl Http3Codec {
         if stream.read_shutdown && stream.write_shutdown {
             self.streams.remove(&stream_id);
             self.pending_closes.remove(&stream_id);
+            self.socket.forget_stream(stream_id);
         }
 
         Ok(())
@@ -236,6 +238,7 @@ impl Http3Codec {
         if remove {
             self.streams.remove(&stream_id);
             self.pending_closes.remove(&stream_id);
+            self.socket.forget_stream(stream_id);
         }
         Ok(())
     }

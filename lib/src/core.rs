@@ -965,6 +965,8 @@ impl Core {
             Self::make_forwarder(context),
             authentication_policy,
             sni_connection_guard,
+            authenticator.clone(),
+            connection_limiter.clone(),
             tunnel_id.clone(),
         );
 

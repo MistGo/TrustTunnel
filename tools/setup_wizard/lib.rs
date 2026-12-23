@@ -208,18 +208,30 @@ Required in non-interactive mode."#,
         user_interaction::install_interrupt_handler();
     }
 
-    let credentials = args
-        .get_one::<String>(CREDENTIALS_PARAM_NAME)
-        .map(|x| x.splitn(2, ':'))
-        .and_then(|mut x| x.next().zip(x.next()))
-        .map(|(a, b)| (a.to_string(), b.to_string()));
-    if let Some((username, password)) = &credentials {
-        if username.is_empty() {
-            eprintln!("Error: Username cannot be empty");
-            return 1;
-        }
-        if password.is_empty() {
-            eprintln!("Error: Password cannot be empty");
+    let credentials = match args.get_one::<String>(CREDENTIALS_PARAM_NAME) {
+        Some(value) => match value.split_once(':') {
+            Some((username, password)) if !username.is_empty() && !password.is_empty() => {
+                Some((username.to_string(), password.to_string()))
+            }
+            Some(("", _)) => {
+                eprintln!("Error: Username cannot be empty");
+                return 1;
+            }
+            Some((_, "")) => {
+                eprintln!("Error: Password cannot be empty");
+                return 1;
+            }
+            _ => {
+                eprintln!("Error: Credentials must be formatted as <username>:<password>");
+                return 1;
+            }
+        },
+        None => None,
+    };
+
+    if let Some(hostname) = args.get_one::<String>(HOSTNAME_PARAM_NAME) {
+        if !acme::validate_domain(hostname) {
+            eprintln!("Error: Invalid hostname '{}'", hostname);
             return 1;
         }
     }
@@ -269,7 +281,10 @@ Required in non-interactive mode."#,
                     &built.credentials_path,
                     &built.rules_path,
                 );
-                fs::write(&path, doc).expect("Couldn't write the library settings to a file");
+                fs::write(&path, doc).unwrap_or_else(|e| {
+                    eprintln!("Error: couldn't write the library settings to '{path}': {e}");
+                    std::process::exit(1);
+                });
             }
             Some(path)
         });
@@ -282,7 +297,10 @@ Required in non-interactive mode."#,
             })
             .or_else(|| {
                 println!("Let's build the TLS hosts settings");
-                let result = tls_hosts_settings::build();
+                let result = tls_hosts_settings::build().unwrap_or_else(|e| {
+                    eprintln!("Error: {e}");
+                    std::process::exit(1);
+                });
                 println!("The TLS hosts settings are successfully built\n");
 
                 let path = get_predefined_params()
@@ -295,12 +313,14 @@ Required in non-interactive mode."#,
                         )
                     });
                 if checked_overwrite(&path, "Overwrite the existing TLS hosts settings file?") {
-                    fs::write(
-                        &path,
-                        toml::ser::to_string(&result.settings)
-                            .expect("Couldn't serialize the TLS hosts settings"),
-                    )
-                    .expect("Couldn't write the TLS hosts settings to a file");
+                    let serialized = toml::ser::to_string(&result.settings).unwrap_or_else(|e| {
+                        eprintln!("Error: couldn't serialize the TLS hosts settings: {e}");
+                        std::process::exit(1);
+                    });
+                    fs::write(&path, serialized).unwrap_or_else(|e| {
+                        eprintln!("Error: couldn't write the TLS hosts settings to '{path}': {e}");
+                        std::process::exit(1);
+                    });
                 }
                 Some((path, Some(result.cert_path), Some(result.key_path)))
             })

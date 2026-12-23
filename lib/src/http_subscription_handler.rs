@@ -138,6 +138,23 @@ async fn handle_stream(
         return Ok(());
     }
 
+    if let Some(auth_key) = config
+        .client_random_auth_key
+        .as_deref()
+        .filter(|key| !key.is_empty())
+    {
+        let allowed = {
+            let live = context.live.read().unwrap();
+            live.rules_engine
+                .as_ref()
+                .is_some_and(|engine| subscription::auth_key_allowed(engine, auth_key))
+        };
+        if !allowed {
+            respond.send_bad_response(StatusCode::FORBIDDEN, Default::default())?;
+            return Ok(());
+        }
+    }
+
     let response = subscription::SubscriptionResponse {
         version: 1,
         hostname: &config.hostname,

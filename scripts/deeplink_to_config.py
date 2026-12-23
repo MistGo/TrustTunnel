@@ -154,6 +154,12 @@ def parse_tlv(data: bytes) -> list[tuple[int, bytes]]:
 # Decoder
 # ---------------------------------------------------------------------------
 
+def _decode_bool(value: bytes, name: str) -> bool:
+    if len(value) != 1 or value[0] not in (0x00, 0x01):
+        raise ValueError(f"invalid {name} value: {value!r}")
+    return value[0] == 0x01
+
+
 def _decode_string_array(data: bytes) -> list[str]:
     """Decode a String[] value: sequence of varint-length-prefixed UTF-8 strings."""
     result: list[str] = []
@@ -188,22 +194,24 @@ def decode_config(data: bytes) -> dict:
         elif tag == TAG_CUSTOM_SNI:
             cfg["custom_sni"] = value.decode()
         elif tag == TAG_HAS_IPV6:
-            cfg["has_ipv6"] = value[0] != 0
+            cfg["has_ipv6"] = _decode_bool(value, "has_ipv6")
         elif tag == TAG_USERNAME:
             cfg["username"] = value.decode()
         elif tag == TAG_PASSWORD:
             cfg["password"] = value.decode()
         elif tag == TAG_SKIP_VERIFICATION:
-            cfg["skip_verification"] = value[0] != 0
+            cfg["skip_verification"] = _decode_bool(value, "skip_verification")
         elif tag == TAG_CERTIFICATE:
             cfg["certificate"] = der_to_pem(value)
         elif tag == TAG_UPSTREAM_PROTOCOL:
+            if len(value) != 1:
+                raise ValueError(f"invalid upstream_protocol value: {value!r}")
             proto_byte = value[0]
             if proto_byte not in PROTOCOL_RMAP:
                 raise ValueError(f"unknown upstream_protocol byte: 0x{proto_byte:02X}")
             cfg["upstream_protocol"] = PROTOCOL_RMAP[proto_byte]
         elif tag == TAG_ANTI_DPI:
-            cfg["anti_dpi"] = value[0] != 0
+            cfg["anti_dpi"] = _decode_bool(value, "anti_dpi")
         elif tag == TAG_CLIENT_RANDOM_PREFIX:
             cfg["client_random_prefix"] = value.decode()
         elif tag == TAG_CLIENT_RANDOM_AUTH_KEY:
@@ -241,16 +249,51 @@ def decode_config(data: bytes) -> dict:
 # TOML emitter (minimal, no external dependency)
 # ---------------------------------------------------------------------------
 
+def _toml_escape(value: str) -> str:
+    escaped = []
+    for ch in value:
+        if ch == "\\":
+            escaped.append("\\\\")
+        elif ch == '"':
+            escaped.append('\\"')
+        elif ch == "\b":
+            escaped.append("\\b")
+        elif ch == "\t":
+            escaped.append("\\t")
+        elif ch == "\n":
+            escaped.append("\\n")
+        elif ch == "\f":
+            escaped.append("\\f")
+        elif ch == "\r":
+            escaped.append("\\r")
+        elif ord(ch) < 0x20 or ord(ch) == 0x7F:
+            escaped.append(f"\\u{ord(ch):04X}")
+        else:
+            escaped.append(ch)
+    return "".join(escaped)
+
+
+def _toml_multiline_escape(value: str) -> str:
+    return (
+        value.replace("\\", "\\\\")
+        .replace('"""', '""\\"')
+        .replace("\r", "\\r")
+        .replace("\b", "\\b")
+        .replace("\f", "\\f")
+        .replace("\x00", "\\u0000")
+    )
+
+
 def _toml_value(v: object) -> str:
     """Format a single TOML value."""
     if isinstance(v, bool):
         return "true" if v else "false"
     if isinstance(v, str):
         if "\n" in v:
-            return f'"""\n{v}"""'
-        return f'"{v}"'
+            return f'"""\n{_toml_multiline_escape(v)}"""'
+        return f'"{_toml_escape(v)}"'
     if isinstance(v, list):
-        inner = ", ".join(f'"{item}"' for item in v)
+        inner = ", ".join(_toml_value(item) for item in v)
         return f"[{inner}]"
     return str(v)
 

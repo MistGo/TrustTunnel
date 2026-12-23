@@ -68,6 +68,7 @@ parse_opts() {
     *)
       log "bad option $OPTARG"
       usage
+      exit 1
     ;;
     esac
   done
@@ -192,8 +193,16 @@ ask_user() {
   fi
 }
 
+current_user() {
+  if [ -n "${USER:-}" ]; then
+    printf '%s' "$USER"
+  else
+    id -un
+  fi
+}
+
 set_is_root() {
-  if [ $USER = "root" ]; then
+  if [ "$(current_user)" = "root" ]; then
     is_root='1'
   fi
   if [ "$(id -u)" = "0" ]; then
@@ -222,7 +231,7 @@ is_dir_owned_by_current_user() {
       return 1
   fi
 
-  if [ "$owner_name" = "$USER" ]; then
+  if [ "$owner_name" = "$(current_user)" ]; then
       return 0
   else
       return 1
@@ -237,8 +246,8 @@ create_dir() {
     if [ "$is_root" -eq 0 ]; then
       echo "Requesting sudo to create directory '$output_dir'"
       if sudo mkdir -p "$output_dir"; then
-        sudo chown -R "${SUDO_USER:-$USER}" "$output_dir"
-        log "'$output_dir' has been created and ownership has been set to '${SUDO_USER:-$USER}'"
+        sudo chown -R "${SUDO_USER:-$(current_user)}" "$output_dir"
+        log "'$output_dir' has been created and ownership has been set to '${SUDO_USER:-$(current_user)}'"
       else
         error_exit "Failed to create '$output_dir' with sudo"
       fi
@@ -257,13 +266,13 @@ check_owner() {
   fi
   if is_dir_owned_by_current_user "$output_dir";
   then
-    log "'$output_dir' exists and is owned by '$USER'"
+    log "'$output_dir' exists and is owned by '$(current_user)'"
   else
-    log "'$output_dir' exists but is not owned by '$USER'"
-    ask_user "Would you like to change the ownership of $output_dir to $USER? [y/N] "
+    log "'$output_dir' exists but is not owned by '$(current_user)'"
+    ask_user "Would you like to change the ownership of $output_dir to $(current_user)? [y/N] "
     case "$response" in
     [yY]|[yY][eE][sS])
-      target_user="${SUDO_USER:-$USER}"
+      target_user="${SUDO_USER:-$(current_user)}"
       if sudo chown -R "$target_user" "$output_dir"; then
         log "Ownership of $output_dir has been changed to '${target_user}'"
       else
@@ -543,8 +552,44 @@ handle_existing() {
 
   log "Package 'trusttunnel' is already present in '${output_dir}'"
   ask_user "Ensure 'TrustTunnel' is stopped before proceeding, continue? [y,N]"
+  case "${response:-}" in
+  [yY]|[yY][eE][sS])
+    remove_existing
+    ;;
+  *)
+    error_exit "Installation cancelled"
+    ;;
+  esac
+}
 
-  remove_existing
+# Function verify_signature verifies the GPG signature of the installed binary
+# when gpg is available and the release archive contains a .sig file.
+verify_signature() {
+  if [ "$uninstall" -eq '1' ]; then
+    return 0
+  fi
+  sig_file="${output_dir}/trusttunnel_endpoint.sig"
+  if [ ! -f "$sig_file" ]; then
+    log "No signature file found; skipping signature verification"
+    return 0
+  fi
+  if ! command -v gpg > /dev/null 2>&1; then
+    echo "Warning: gpg is not installed; skipping release signature verification" 1>&2
+    return 0
+  fi
+  gnupg_home=$(mktemp -d)
+  if ! gpg --homedir "$gnupg_home" --batch --quiet --keyserver 'keys.openpgp.org' \
+      --recv-key '28645AC9776EC4C00BCE2AFC0FE641E7235E2EC6' > /dev/null 2>&1; then
+    rm -rf "${gnupg_home:?}"
+    error_exit "Failed to import the TrustTunnel release signing key"
+  fi
+  if ! gpg --homedir "$gnupg_home" --batch --quiet --verify "$sig_file" \
+      "${output_dir}/trusttunnel_endpoint" > /dev/null 2>&1; then
+    rm -rf "${gnupg_home:?}"
+    error_exit "Release signature verification failed for '${output_dir}/trusttunnel_endpoint'"
+  fi
+  rm -rf "${gnupg_home:?}"
+  log "Release signature verified"
 }
 
 # Function download downloads the package from the url.
@@ -651,6 +696,8 @@ check_package
 handle_existing
 
 unpack
+
+verify_signature
 
 if [ -f "${output_dir}/setup_wizard" ] || [ -f "${output_dir}/trusttunnel_endpoint_setup_wizard" ]; then
   error_exit "The archive contains a standalone setup wizard. Use the installer from the matching release."

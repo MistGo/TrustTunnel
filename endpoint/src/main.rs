@@ -305,7 +305,9 @@ fn main() {
     let settings_path = args.get_one::<String>(SETTINGS_PARAM_NAME).unwrap();
     let settings_contents =
         std::fs::read_to_string(settings_path).expect("Couldn't read the settings file");
-    let settings: Settings = toml::from_str(&settings_contents).unwrap_or_else(|e| {
+    let resolved_settings_contents =
+        resolve_relative_config_paths(&settings_contents, settings_path);
+    let settings: Settings = toml::from_str(&resolved_settings_contents).unwrap_or_else(|e| {
         eprintln!("Error: couldn't parse the settings file {settings_path}: {e}");
         std::process::exit(1);
     });
@@ -549,9 +551,10 @@ fn main() {
                         &tls_hosts_settings,
                         sub.hostname.as_deref(),
                     )?;
-                    if let Err(e) =
-                        client_config::validate_subscription_url_host(&tls_hosts_settings)
-                    {
+                    if let Err(e) = client_config::validate_subscription_url_host(
+                        &tls_hosts_settings,
+                        sub.hostname.as_deref(),
+                    ) {
                         eprintln!("Error: {e}");
                         std::process::exit(1);
                     }
@@ -645,7 +648,11 @@ fn main() {
             name,
             dns_upstreams,
             subscription_url,
-        );
+        )
+        .unwrap_or_else(|e| {
+            eprintln!("Error: {e}");
+            std::process::exit(1);
+        });
 
         let format = args
             .get_one::<String>(FORMAT_PARAM_NAME)
@@ -987,6 +994,30 @@ fn read_settings_for_reload(
     }
 }
 
+/// Resolve `credentials_file` and `rules_file` relative to the settings file
+/// directory before deserialization, matching reload and `--check-config`.
+fn resolve_relative_config_paths(settings_contents: &str, settings_path: &str) -> String {
+    let mut doc: Document = match settings_contents.parse() {
+        Ok(doc) => doc,
+        Err(_) => return settings_contents.to_string(),
+    };
+    let base = Path::new(settings_path)
+        .parent()
+        .unwrap_or_else(|| Path::new("."));
+    for key in ["credentials_file", "rules_file"] {
+        if let Some(item) = doc.get_mut(key) {
+            if let Some(value) = item.as_str() {
+                let path = Path::new(value);
+                if !path.is_absolute() {
+                    let resolved = base.join(path).to_string_lossy().into_owned();
+                    *item = toml_edit::value(resolved);
+                }
+            }
+        }
+    }
+    doc.to_string()
+}
+
 fn extract_rules_file_path(settings_contents: &str, settings_path: &str) -> Option<PathBuf> {
     extract_settings_file_path(settings_contents, settings_path, "rules_file")
 }
@@ -1024,7 +1055,8 @@ fn run_check_config(settings_path: &str, tls_hosts_path: &str) -> i32 {
         }
     };
 
-    let settings: Settings = match toml::from_str(&contents) {
+    let resolved_contents = resolve_relative_config_paths(&contents, settings_path);
+    let settings: Settings = match toml::from_str(&resolved_contents) {
         Ok(settings) => settings,
         Err(e) => {
             eprintln!("error: {settings_path}: {e}");

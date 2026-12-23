@@ -43,20 +43,20 @@ impl HttpDemux {
         if !self.core_settings.ping_enable {
             return false;
         }
-        if let Some(path) = self.core_settings.ping_path.as_ref() {
-            return request.uri.path().starts_with(path);
-        }
-        false
+        self.core_settings
+            .ping_path
+            .as_deref()
+            .is_some_and(|base| path_matches_base(request.uri.path(), base))
     }
 
     fn check_speedtest(&self, request: &http_codec::RequestHeaders) -> bool {
         if !self.core_settings.speedtest_enable {
             return false;
         }
-        if let Some(path) = self.core_settings.speedtest_path.as_ref() {
-            return request.uri.path().starts_with(path);
-        }
-        false
+        self.core_settings
+            .speedtest_path
+            .as_deref()
+            .is_some_and(|base| path_matches_base(request.uri.path(), base))
     }
 
     fn check_reverse_proxy_path(&self, request: &http_codec::RequestHeaders) -> bool {
@@ -66,7 +66,20 @@ impl HttpDemux {
         self.core_settings
             .reverse_proxy
             .as_ref()
-            .map(|x| x.path_mask.as_str())
-            .is_some_and(|x| request.uri.path().starts_with(x))
+            .is_some_and(|x| path_matches_base(request.uri.path(), x.path_mask.as_str()))
     }
+}
+
+fn path_matches_base(path: &str, base: &str) -> bool {
+    if base == "/" {
+        return path.starts_with('/');
+    }
+    let base = base.trim_end_matches('/');
+    if base.is_empty() {
+        return path.starts_with('/');
+    }
+    path == base
+        || path
+            .strip_prefix(base)
+            .is_some_and(|rest| rest.starts_with('/'))
 }

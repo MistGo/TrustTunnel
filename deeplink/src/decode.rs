@@ -10,15 +10,18 @@ fn decode_string_array(data: &[u8]) -> Result<Vec<String>> {
     while offset < data.len() {
         let (len, new_offset) = decode_varint(data, offset)?;
         offset = new_offset;
-        let len = len as usize;
-        if offset + len > data.len() {
+        let len = usize::try_from(len).map_err(|_| DeepLinkError::VarintOverflow(len))?;
+        let end = offset
+            .checked_add(len)
+            .ok_or(DeepLinkError::VarintOverflow(len as u64))?;
+        if end > data.len() {
             return Err(DeepLinkError::TruncatedListEntry {
                 expected: len,
                 got: data.len() - offset,
             });
         }
-        result.push(decode_string(&data[offset..offset + len])?);
-        offset += len;
+        result.push(decode_string(&data[offset..end])?);
+        offset = end;
     }
     Ok(result)
 }
@@ -96,10 +99,19 @@ impl<'a> TlvParser<'a> {
         };
         self.offset = new_offset;
 
-        let length = length as usize;
+        let length = match usize::try_from(length) {
+            Ok(length) => length,
+            Err(_) => return Some(Err(DeepLinkError::VarintOverflow(length))),
+        };
+        let end = match self.offset.checked_add(length) {
+            Some(end) => end,
+            None => {
+                return Some(Err(DeepLinkError::VarintOverflow(length as u64)));
+            }
+        };
 
         // Check if we have enough data
-        if self.offset + length > self.data.len() {
+        if end > self.data.len() {
             return Some(Err(DeepLinkError::TruncatedTlv {
                 tag: tag_u64,
                 expected: length,
@@ -108,8 +120,8 @@ impl<'a> TlvParser<'a> {
         }
 
         // Extract value
-        let value = self.data[self.offset..self.offset + length].to_vec();
-        self.offset += length;
+        let value = self.data[self.offset..end].to_vec();
+        self.offset = end;
 
         Some(Ok((tag, value)))
     }
@@ -187,30 +199,12 @@ pub fn decode_tlv_payload(payload: &[u8]) -> Result<DeepLinkConfig> {
             }
             TlvTag::ClientRandomPrefix => {
                 let prefix = decode_string(&value)?;
-                // Validate hex format
-                let (prefix_part, mask_part) = prefix.split_once('/').unwrap_or((&prefix, ""));
-                hex::decode(prefix_part).map_err(|e| {
-                    DeepLinkError::InvalidAddress(format!(
-                        "client_random_prefix must be valid hex: {}",
-                        e
-                    ))
-                })?;
-                hex::decode(mask_part).map_err(|e| {
-                    DeepLinkError::InvalidAddress(format!(
-                        "client_random_prefix mask must be valid hex: {}",
-                        e
-                    ))
-                })?;
+                crate::types::validate_client_random_prefix(&prefix)?;
                 client_random_prefix = Some(prefix);
             }
             TlvTag::ClientRandomAuthKey => {
                 let auth_key = decode_string(&value)?;
-                hex::decode(&auth_key).map_err(|e| {
-                    DeepLinkError::InvalidAddress(format!(
-                        "client_random_auth_key must be valid hex: {}",
-                        e
-                    ))
-                })?;
+                crate::types::validate_client_random_auth_key(&auth_key)?;
                 client_random_auth_key = Some(auth_key);
             }
             TlvTag::TlsProfile => {

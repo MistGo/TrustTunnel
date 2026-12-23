@@ -227,6 +227,12 @@ impl TlsDemux {
         };
         let catch_all_sni = tls_settings.catch_all_sni.clone();
         if let Some(name) = &catch_all_sni {
+            if settings.reverse_proxy.is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "catch_all_sni requires [reverse_proxy] to be configured".to_string(),
+                ));
+            }
             if !reverse_proxy_hosts.contains_key(name) && !main_hosts.contains_key(name) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,

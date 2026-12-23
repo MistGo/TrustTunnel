@@ -19,36 +19,43 @@ pub struct Built {
 }
 
 pub fn build() -> Built {
+    let listen_address = crate::get_predefined_params()
+        .listen_address
+        .clone()
+        .unwrap_or_else(|| {
+            ask_for_input(
+                &format!(
+                    "{} (native: 0.0.0.0:443; Docker with 443:8443 mapping: 0.0.0.0:8443)",
+                    Settings::doc_listen_address()
+                ),
+                Some(Settings::default_listen_address().to_string()),
+            )
+        });
     let builder = Settings::builder()
-        .listen_address(
-            crate::get_predefined_params()
-                .listen_address
-                .clone()
-                .unwrap_or_else(|| {
-                    ask_for_input(
-                        &format!(
-                            "{} (native: 0.0.0.0:443; Docker with 443:8443 mapping: 0.0.0.0:8443)",
-                            Settings::doc_listen_address()
-                        ),
-                        Some(Settings::default_listen_address().to_string()),
-                    )
-                }),
-        )
-        .unwrap();
+        .listen_address(listen_address)
+        .unwrap_or_else(|e| {
+            eprintln!("Error: invalid listen address: {e:?}");
+            std::process::exit(1);
+        });
 
     // Collect credentials first, then build settings
     let (credentials_path, clients) = build_credentials();
 
+    let settings = builder
+        .listen_protocols(ListenProtocolSettings {
+            http1: Some(Http1Settings::builder().build()),
+            http2: Some(Http2Settings::builder().build()),
+            quic: Some(QuicSettings::builder().build()),
+        })
+        .clients(clients)
+        .build()
+        .unwrap_or_else(|e| {
+            eprintln!("Error: couldn't build the library settings: {e:?}");
+            std::process::exit(1);
+        });
+
     Built {
-        settings: builder
-            .listen_protocols(ListenProtocolSettings {
-                http1: Some(Http1Settings::builder().build()),
-                http2: Some(Http2Settings::builder().build()),
-                quic: Some(QuicSettings::builder().build()),
-            })
-            .clients(clients)
-            .build()
-            .expect("Couldn't build the library settings"),
+        settings,
         credentials_path,
         rules_path: build_rules(),
     }
@@ -61,7 +68,13 @@ fn build_credentials() -> (String, Vec<Client>) {
             "Reuse the existing credentials file: {DEFAULT_CREDENTIALS_PATH}?"
         ))
     {
-        let clients = read_credentials_file(DEFAULT_CREDENTIALS_PATH).unwrap_or_default();
+        let clients = read_credentials_file(DEFAULT_CREDENTIALS_PATH).unwrap_or_else(|| {
+            eprintln!(
+                "Error: couldn't read the existing credentials file '{}'",
+                DEFAULT_CREDENTIALS_PATH
+            );
+            std::process::exit(1);
+        });
         return (DEFAULT_CREDENTIALS_PATH.into(), clients);
     }
 
@@ -77,7 +90,10 @@ fn build_credentials() -> (String, Vec<Client>) {
             &path,
             &compose_credentials_content(users.iter().cloned()),
         )
-        .expect("Couldn't write the credentials into a file");
+        .unwrap_or_else(|e| {
+            eprintln!("Error: couldn't write the credentials into '{path}': {e}");
+            std::process::exit(1);
+        });
         println!("The user credentials are written to the file: {}", path);
     }
 
@@ -135,7 +151,10 @@ fn build_rules() -> String {
             println!("Let's create connection filtering rules");
             let rules_config = crate::rules_settings::build();
             let rules_content = generate_rules_toml_content(&rules_config);
-            fs::write(&path, rules_content).expect("Couldn't write the rules into a file");
+            fs::write(&path, rules_content).unwrap_or_else(|e| {
+                eprintln!("Error: couldn't write the rules into '{path}': {e}");
+                std::process::exit(1);
+            });
             println!("The rules configuration is written to the file: {}", path);
         }
 

@@ -225,8 +225,9 @@ impl forwarder::TcpConnector for TcpConnector {
         id: log_utils::IdChain<u64>,
         meta: forwarder::TcpConnectionMeta,
     ) -> Result<(Box<dyn pipe::Source>, Box<dyn pipe::Sink>), tunnel::ConnectionError> {
-        // Enforce private network restrictions before forwarding to SOCKS5
-        if !self.context.settings.allow_private_network_connections {
+        let allow_private = self.context.settings.allow_private_network_connections;
+        // Enforce private network restrictions before forwarding to SOCKS5.
+        if !allow_private {
             if let net_utils::TcpDestination::Address(addr) = &meta.destination {
                 let ip = addr.ip();
                 if !net_utils::is_global_ip(&ip) {
@@ -242,8 +243,51 @@ impl forwarder::TcpConnector for TcpConnector {
             net_utils::TcpDestination::Address(x) => {
                 (socks5_client::Address::IpAddress(x.ip()), x.port())
             }
-            net_utils::TcpDestination::HostName(x) => {
+            net_utils::TcpDestination::HostName(x) if allow_private => {
                 (socks5_client::Address::DomainName(Cow::Borrowed(&x.0)), x.1)
+            }
+            net_utils::TcpDestination::HostName(x) => {
+                // Resolve on the endpoint, validate the address and send the
+                // resolved IP to SOCKS5 so a hostname cannot resolve to a
+                // private address on the SOCKS5 side.
+                let resolved = tokio::net::lookup_host((x.0.as_ref(), x.1))
+                    .await
+                    .map_err(tunnel::ConnectionError::Io)?;
+                enum Selection {
+                    Loopback,
+                    NonRoutable,
+                    Suitable(SocketAddr),
+                }
+                let mut status = None;
+                for addr in resolved {
+                    let ip = addr.ip();
+                    if ip.is_ipv6() && !self.context.settings.ipv6_available {
+                        continue;
+                    }
+                    if net_utils::is_global_ip(&ip) {
+                        status = Some(Selection::Suitable(addr));
+                        break;
+                    }
+                    if status.is_none() && ip.is_loopback() {
+                        status = Some(Selection::Loopback);
+                        continue;
+                    }
+                    status = Some(Selection::NonRoutable);
+                }
+                match status {
+                    None => {
+                        return Err(tunnel::ConnectionError::Other(
+                            "DNS resolved to an empty address list".to_string(),
+                        ))
+                    }
+                    Some(Selection::Loopback) => return Err(tunnel::ConnectionError::DnsLoopback),
+                    Some(Selection::NonRoutable) => {
+                        return Err(tunnel::ConnectionError::DnsNonroutable)
+                    }
+                    Some(Selection::Suitable(addr)) => {
+                        (socks5_client::Address::IpAddress(addr.ip()), addr.port())
+                    }
+                }
             }
         };
 

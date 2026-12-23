@@ -14,31 +14,55 @@ In case `Y` is omitted, the script collects all the records until the latest ver
 `v` before the version number is optional, that is, `v1.1.1` is the same as `1.1.1`.
 """
 
+import re
 import sys
 
 
 def parse_version(s: str):
-    return tuple(map(int, s.split('.')))
+    s = s.strip().removeprefix('v')
+    match = re.match(r'^(\d+(?:\.\d+)*)', s)
+    if match is None:
+        raise ValueError(f'invalid version: {s!r}')
+    return tuple(map(int, match.group(1).split('.')))
 
 
-oldest_version = parse_version(sys.argv[1].removeprefix('v'))
-latest_version = parse_version(sys.argv[2].removeprefix('v')) if len(sys.argv) > 2 else None
+def parse_heading(line: str):
+    """Return a version tuple for a version heading, or None for other headings."""
+    match = re.match(r'^##\s+\[?(?:v)?(\d+(?:\.\d+)*)', line)
+    if match is None:
+        return None
+    return parse_version(match.group(1))
 
-with open('CHANGELOG.md', 'r', encoding='UTF-8') as file:
+
+def main() -> int:
+    if len(sys.argv) < 2:
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+
+    oldest_version = parse_version(sys.argv[1])
+    latest_version = (
+        parse_version(sys.argv[2]) if len(sys.argv) > 2 else None
+    )
+
+    output = []
     recording = False
-    output = ''
-    lines = file.readlines()
+    with open('CHANGELOG.md', 'r', encoding='UTF-8') as file:
+        for line in map(str.rstrip, file):
+            if line.startswith('## '):
+                found_version = parse_heading(line)
+                if found_version is None:
+                    # Headings such as [Unreleased] are not version sections.
+                    recording = False
+                    continue
+                recording = oldest_version < found_version and (
+                    latest_version is None or found_version <= latest_version
+                )
+            elif recording and len(line) > 0:
+                output.append(line)
 
-    for line in map(str.rstrip, lines):
-        if line.startswith('## '):
-            found_version = parse_version(line.removeprefix('## '))
-            if latest_version is None:
-                found_version = latest_version
-            if oldest_version < found_version <= latest_version:
-                recording = True
-            else:
-                break
-        elif recording and len(line) > 0:
-            output += line + '\n'
+    print('\n'.join(output))
+    return 0
 
-    print(output)
+
+if __name__ == '__main__':
+    sys.exit(main())

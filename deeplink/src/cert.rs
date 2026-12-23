@@ -42,7 +42,10 @@ fn read_asn1_length(data: &[u8], offset: usize) -> Result<(usize, usize)> {
 
     // Long form: first byte tells us how many bytes encode the length
     let num_bytes = (first & 0x7F) as usize;
-    if num_bytes == 0 || offset + 1 + num_bytes > data.len() {
+    if num_bytes == 0
+        || num_bytes > std::mem::size_of::<usize>()
+        || offset + 1 + num_bytes > data.len()
+    {
         return Err(DeepLinkError::InvalidCertificate(
             "invalid ASN.1 length encoding".to_string(),
         ));
@@ -50,7 +53,12 @@ fn read_asn1_length(data: &[u8], offset: usize) -> Result<(usize, usize)> {
 
     let mut length = 0usize;
     for i in 0..num_bytes {
-        length = (length << 8) | (data[offset + 1 + i] as usize);
+        length = length
+            .checked_shl(8)
+            .and_then(|x| x.checked_add(data[offset + 1 + i] as usize))
+            .ok_or_else(|| {
+                DeepLinkError::InvalidCertificate("ASN.1 length overflow".to_string())
+            })?;
     }
 
     Ok((length, offset + 1 + num_bytes))

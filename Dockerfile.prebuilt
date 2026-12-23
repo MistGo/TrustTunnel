@@ -3,7 +3,7 @@ FROM debian:bookworm-slim
 ARG TT_VERSION
 ARG TARGETARCH
 ARG TT_RELEASE_BASE_URL="https://github.com/TrustTunnel/TrustTunnel/releases/download"
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl tar iproute2 && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl gnupg tar iproute2 && rm -rf /var/lib/apt/lists/*
 RUN set -eux; \
     case "$TARGETARCH" in \
         amd64) TT_ARCH="x86_64" ;; \
@@ -17,6 +17,12 @@ RUN set -eux; \
     if [ -f /tmp/release/*/setup_wizard ] || [ -f /tmp/release/*/trusttunnel_endpoint_setup_wizard ]; then \
         echo "Release ${TT_VERSION} contains a standalone setup wizard and does not support --setup-wizard" >&2; \
         exit 1; \
+    fi; \
+    if [ -f /tmp/release/*/trusttunnel_endpoint.sig ]; then \
+        GNUPG_HOME=$(mktemp -d); \
+        gpg --homedir "$GNUPG_HOME" --batch --quiet --keyserver keys.openpgp.org --recv-key 28645AC9776EC4C00BCE2AFC0FE641E7235E2EC6; \
+        gpg --homedir "$GNUPG_HOME" --batch --quiet --verify /tmp/release/*/trusttunnel_endpoint.sig /tmp/release/*/trusttunnel_endpoint; \
+        rm -rf "$GNUPG_HOME"; \
     fi; \
     cp /tmp/release/*/trusttunnel_endpoint /bin/
 COPY --chmod=755 /docker-entrypoint.sh /scripts/
